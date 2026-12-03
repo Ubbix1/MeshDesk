@@ -1,0 +1,6 @@
+{
+  "name": "MeshDesk",
+  "description": "Peer-to-peer remote desktop host and controller for Android over Tailscale with MediaProjection screen sharing, Accessibility touch control, and PIN/unattended authentication.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

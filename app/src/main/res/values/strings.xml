@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">MeshDesk</string>
+    <string name="accessibility_service_label">MeshDesk Remote Touch Control</string>
+    <string name="accessibility_service_description">Allows authenticated remote peers on your Tailscale mesh or trusted local network to perform taps, swipes, scrolls, and system navigation gestures when you actively accept a remote control session.</string>
+    <string name="host_notification_channel_name">Remote Screen Sharing</string>
+    <string name="host_notification_channel_desc">Active status and instant stop control while sharing your screen with an authenticated peer.</string>
+    <string name="host_notification_title">MeshDesk Host Active</string>
+    <string name="host_notification_waiting">Waiting for authenticated Tailscale peer on port %1$d</string>
+    <string name="host_notification_streaming">Streaming screen to %1$s (%2$s)</string>
+    <string name="action_stop_sharing">Stop Sharing</string>
+    <string name="nav_home">Desk</string>
+    <string name="nav_tailnet">Tailnet</string>
+    <string name="nav_history">Activity</string>
+    <string name="nav_security">Security</string>
+    <string name="accessibility_disclosure_title">Remote Touch Control Permission</string>
+    <string name="accessibility_disclosure_body">MeshDesk uses Android AccessibilityService exclusively to execute touch taps, drags, and system navigation (Back, Home, Recents) sent by a peer you explicitly authorize via PIN or Unattended Password.\n\nMeshDesk never reads passwords, screen text, or accessibility events for tracking, and only dispatches gestures while a remote session is active and Touch Control is granted.</string>
+    <string name="error_invalid_address">Enter a valid Tailscale IP (100.x.y.z), LAN IP, or hostname.</string>
+    <string name="error_empty_pin">Enter the 6-digit Session PIN or Unattended Password.</string>
+</resources>
