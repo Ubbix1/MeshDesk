@@ -4,7 +4,6 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaCodec
 import android.media.MediaFormat
-import android.os.Build
 import android.view.Surface
 import com.example.security.CryptoAuth
 import com.example.security.SessionCryptoBox
@@ -15,12 +14,14 @@ import java.io.DataOutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.nio.ByteBuffer
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -40,6 +41,7 @@ sealed interface ClientConnectionState {
         val targetHost: String,
         val port: Int,
         val challenge: AuthChallengePacket,
+        val hostFingerprint: String = "",
     ) : ClientConnectionState
     data class WaitingHostApproval(val hostName: String) : ClientConnectionState
     data class Connected(
@@ -49,6 +51,7 @@ sealed interface ClientConnectionState {
         val allowTouch: Boolean,
         val allowClipboard: Boolean,
         val e2eEncrypted: Boolean = false,
+        val hostFingerprint: String = "",
     ) : ClientConnectionState
     data class Reconnecting(
         val hostName: String,
@@ -81,11 +84,22 @@ data class SessionTelemetry(
     val codecLabel: String = "JPEG",
 )
 
+data class ClientSessionLogEvent(
+    val hostName: String,
+    val targetHost: String,
+    val authMethod: String,
+    val startedAtMs: Long,
+    val durationSeconds: Long,
+    val avgRttMs: Long,
+    val outcome: String,
+)
+
 private data class ResumeContext(
     val host: String,
     val port: Int,
     val hostName: String,
     val hostDeskId: String,
+    val hostFingerprint: String,
     val clientName: String,
     val clientDeskId: String,
     val initialMode: AuthMode,
@@ -99,6 +113,10 @@ private data class ResumeContext(
 class P2PClientSession {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val decodeExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "MeshDeskH264Decoder").apply { isDaemon = true }
+    }
+    private val decodeDispatcher = decodeExecutor.asCoroutineDispatcher()
 
     private var socket: Socket? = null
     private var input: DataInputStream? = null
@@ -107,11 +125,19 @@ class P2PClientSession {
     private var readerJob: Job? = null
     private var writerJob: Job? = null
     private var heartbeatJob: Job? = null
+    private var decodeJob: Job? = null
     private var reconnectJob: Job? = null
     private var outboundChannel: Channel<Pair<PacketType, ByteArray>>? = null
+    private var inboundH264Channel: Channel<H264NalPacket>? = null
     private var activeChallenge: AuthChallengePacket? = null
+    private var activeHostFingerprint: String = ""
+    private var expectedHostFingerprint: String? = null
     private var currentHost: String = ""
     private var currentPort: Int = WireProtocol.DEFAULT_PORT
+    private var activeSessionStartMs: Long = 0L
+    private var activeAuthMethodLabel: String = "PIN"
+    private var rttAccumulatorMs: Long = 0L
+    private var rttSampleCount: Long = 0L
     @Volatile
     private var resumeContext: ResumeContext? = null
     private val isUserDisconnecting = AtomicBoolean(false)
@@ -119,7 +145,11 @@ class P2PClientSession {
     private var highRttStreak = 0
     private var lowRttStreak = 0
 
-    private val h264Decoder = H264SurfaceDecoder()
+    private val h264Decoder = H264SurfaceDecoder(
+        onRequestIdrSync = {
+            outboundChannel?.trySend(PacketType.IDR_SYNC_REQUEST to ByteArray(0))
+        }
+    )
 
     private val _connectionState = MutableStateFlow<ClientConnectionState>(ClientConnectionState.Idle)
     val connectionState: StateFlow<ClientConnectionState> = _connectionState.asStateFlow()
@@ -136,8 +166,11 @@ class P2PClientSession {
     private val _incomingClipboard = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val incomingClipboard: SharedFlow<String> = _incomingClipboard.asSharedFlow()
 
-    private val _sessionClosedEvent = MutableSharedFlow<String>(extraBufferCapacity = 2)
+    private val _sessionClosedEvent = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val sessionClosedEvent: SharedFlow<String> = _sessionClosedEvent.asSharedFlow()
+
+    private val _sessionFinishedLog = MutableSharedFlow<ClientSessionLogEvent>(extraBufferCapacity = 8)
+    val sessionFinishedLog: SharedFlow<ClientSessionLogEvent> = _sessionFinishedLog.asSharedFlow()
 
     fun attachH264Surface(surface: Surface?) {
         h264Decoder.attachSurface(surface)
@@ -147,18 +180,26 @@ class P2PClientSession {
         h264Decoder.detachSurface(surface)
     }
 
-    suspend fun connect(host: String, port: Int = WireProtocol.DEFAULT_PORT) {
+    suspend fun connect(
+        host: String,
+        port: Int = WireProtocol.DEFAULT_PORT,
+        expectedFingerprint: String? = null,
+    ) {
         disconnect(silent = true)
         isUserDisconnecting.set(false)
         currentHost = host.trim()
         currentPort = port
+        expectedHostFingerprint = expectedFingerprint?.takeIf { it.isNotBlank() }
+        activeSessionStartMs = System.currentTimeMillis()
+        rttAccumulatorMs = 0L
+        rttSampleCount = 0L
         _connectionState.value = ClientConnectionState.Connecting(currentHost, currentPort)
 
         withContext(Dispatchers.IO) {
             runCatching {
                 val sock = Socket()
                 sock.tcpNoDelay = true
-                sock.soTimeout = 15_000
+                sock.soTimeout = 8_000
                 sock.connect(InetSocketAddress(currentHost, currentPort), 6_000)
                 val dis = DataInputStream(BufferedInputStream(sock.getInputStream()))
                 val dos = DataOutputStream(BufferedOutputStream(sock.getOutputStream()))
@@ -168,14 +209,36 @@ class P2PClientSession {
                     throw IllegalStateException("Unexpected handshake packet from host.")
                 }
                 val challenge = WireProtocol.decodeAuthChallenge(firstPacket.payload)
+                val sigValid = CryptoAuth.verifyChallengeSignature(
+                    hostIdentityPublicKeyEncoded = challenge.hostIdentityPublicKey,
+                    signatureBytes = challenge.hostSignature,
+                    hostDeskId = challenge.hostDeskId,
+                    nonceHex = challenge.nonceHex,
+                    unattendedSaltHex = challenge.unattendedSaltHex,
+                    hostEcdhPublicKey = challenge.hostEcdhPublicKey,
+                )
+                if (!sigValid || challenge.hostEcdhPublicKey.isEmpty()) {
+                    throw SecurityException("Host identity signature verification failed.")
+                }
+
+                val fingerprint = CryptoAuth.computePublicKeyFingerprint(challenge.hostIdentityPublicKey)
+                val expectedFp = expectedHostFingerprint
+                if (!expectedFp.isNullOrBlank() && !CryptoAuth.constantTimeEquals(expectedFp, fingerprint)) {
+                    throw SecurityException(
+                        "Host identity key changed! Expected ${CryptoAuth.formatShortFingerprint(expectedFp)}, got ${CryptoAuth.formatShortFingerprint(fingerprint)}."
+                    )
+                }
+
                 socket = sock
                 input = dis
                 output = dos
                 activeChallenge = challenge
+                activeHostFingerprint = fingerprint
                 _connectionState.value = ClientConnectionState.AwaitingAuth(
                     targetHost = currentHost,
                     port = currentPort,
                     challenge = challenge,
+                    hostFingerprint = fingerprint,
                 )
             }.onFailure { err ->
                 closeSockets()
@@ -197,13 +260,14 @@ class P2PClientSession {
         val dos = output ?: return
         val dis = input ?: return
 
+        activeAuthMethodLabel = mode.wireValue
+        activeSessionStartMs = System.currentTimeMillis()
         _connectionState.value = ClientConnectionState.WaitingHostApproval(challenge.hostName)
 
         withContext(Dispatchers.IO) {
             runCatching {
-                val clientEcdhPair = if (challenge.hostEcdhPublicKey.isNotEmpty()) {
-                    runCatching { CryptoAuth.generateEphemeralEcKeyPair() }.getOrNull()
-                } else null
+                val clientEcdhPair = CryptoAuth.generateEphemeralEcKeyPair()
+                val clientEcdhPub = clientEcdhPair.public.encoded
 
                 val keyMaterial = when (mode) {
                     AuthMode.PIN -> secret.trim()
@@ -213,23 +277,67 @@ class P2PClientSession {
                     )
                     AuthMode.RECONNECT_TOKEN -> secret.trim()
                 }
-                val proof = CryptoAuth.computeChallengeProof(keyMaterial, challenge.nonceHex)
+                val proof = CryptoAuth.computeBoundChallengeProof(
+                    secretKeyMaterial = keyMaterial,
+                    nonceHex = challenge.nonceHex,
+                    hostDeskId = challenge.hostDeskId,
+                    clientDeskId = clientDeskId,
+                    hostEcdhPublicKey = challenge.hostEcdhPublicKey,
+                    clientEcdhPublicKey = clientEcdhPub,
+                )
                 val resp = AuthResponsePacket(
                     authMode = mode,
                     proofHex = proof,
                     clientName = clientName,
                     clientDeskId = clientDeskId,
-                    clientEcdhPublicKey = clientEcdhPair?.public?.encoded ?: ByteArray(0),
+                    clientEcdhPublicKey = clientEcdhPub,
                 )
                 WireProtocol.writePacket(dos, PacketType.AUTH_RESPONSE, WireProtocol.encodeAuthResponse(resp))
 
+                val expectedCrypto = CryptoAuth.deriveSessionCryptoBox(
+                    ownPrivateKey = clientEcdhPair.private,
+                    peerPublicKeyEncoded = challenge.hostEcdhPublicKey,
+                    nonceHex = challenge.nonceHex,
+                    authKeyMaterial = keyMaterial,
+                    hostEcdhPublicKey = challenge.hostEcdhPublicKey,
+                    clientEcdhPublicKey = clientEcdhPub,
+                    isHost = false,
+                )
+
                 sock.soTimeout = 50_000
-                val resultPacket = WireProtocol.readPacket(dis)
-                if (resultPacket.type != PacketType.AUTH_RESULT) {
-                    throw IllegalStateException("Invalid auth response from host.")
+                val rawResultPacket = WireProtocol.readRawPacket(dis)
+                val result: AuthResultPacket = when (rawResultPacket.type) {
+                    PacketType.ENCRYPTED_AUTH_RESULT -> {
+                        val plain = expectedCrypto.decrypt(rawResultPacket.payload)
+                        WireProtocol.decodeAuthResult(plain)
+                    }
+                    PacketType.AUTH_RESULT -> {
+                        val unencrypted = WireProtocol.decodeAuthResult(rawResultPacket.payload)
+                        require(!unencrypted.accepted) {
+                            "Security violation: host sent unencrypted AUTH_RESULT acceptance"
+                        }
+                        unencrypted
+                    }
+                    else -> throw IllegalStateException("Invalid auth response from host.")
                 }
-                val result = WireProtocol.decodeAuthResult(resultPacket.payload)
+
                 if (!result.accepted) {
+                    val outcome = if (rawResultPacket.type == PacketType.ENCRYPTED_AUTH_RESULT) {
+                        "REJECTED"
+                    } else {
+                        "AUTH_FAILED"
+                    }
+                    _sessionFinishedLog.tryEmit(
+                        ClientSessionLogEvent(
+                            hostName = challenge.hostName,
+                            targetHost = currentHost,
+                            authMethod = activeAuthMethodLabel,
+                            startedAtMs = activeSessionStartMs,
+                            durationSeconds = 0L,
+                            avgRttMs = 0L,
+                            outcome = outcome,
+                        )
+                    )
                     resumeContext = null
                     closeSockets()
                     _connectionState.value = ClientConnectionState.Error(
@@ -238,25 +346,16 @@ class P2PClientSession {
                     return@runCatching
                 }
 
-                val crypto = if (clientEcdhPair != null && challenge.hostEcdhPublicKey.isNotEmpty()) {
-                    runCatching {
-                        CryptoAuth.deriveSessionCryptoBox(
-                            ownPrivateKey = clientEcdhPair.private,
-                            peerPublicKeyEncoded = challenge.hostEcdhPublicKey,
-                            nonceHex = challenge.nonceHex,
-                            isHost = false,
-                        )
-                    }.getOrNull()
-                } else null
-                sessionCryptoBox = crypto
-
+                sessionCryptoBox = expectedCrypto
                 sock.soTimeout = 15_000
                 isUserDisconnecting.set(false)
+                activeSessionStartMs = System.currentTimeMillis()
                 resumeContext = ResumeContext(
                     host = currentHost,
                     port = currentPort,
                     hostName = challenge.hostName,
                     hostDeskId = challenge.hostDeskId,
+                    hostFingerprint = activeHostFingerprint,
                     clientName = clientName,
                     clientDeskId = clientDeskId,
                     initialMode = mode,
@@ -264,7 +363,7 @@ class P2PClientSession {
                     reconnectTokenHex = result.reconnectTokenHex,
                     allowTouch = result.allowTouch,
                     allowClipboard = result.allowClipboard,
-                    e2eEncrypted = crypto != null,
+                    e2eEncrypted = true,
                 )
 
                 _connectionState.value = ClientConnectionState.Connected(
@@ -273,9 +372,10 @@ class P2PClientSession {
                     targetHost = currentHost,
                     allowTouch = result.allowTouch,
                     allowClipboard = result.allowClipboard,
-                    e2eEncrypted = crypto != null,
+                    e2eEncrypted = true,
+                    hostFingerprint = activeHostFingerprint,
                 )
-                startStreamLoops(dis, dos, crypto)
+                startStreamLoops(dis, dos, expectedCrypto)
             }.onFailure { err ->
                 resumeContext = null
                 closeSockets()
@@ -289,21 +389,34 @@ class P2PClientSession {
     private fun startStreamLoops(
         dis: DataInputStream,
         dos: DataOutputStream,
-        crypto: SessionCryptoBox?,
+        crypto: SessionCryptoBox,
     ) {
         readerJob?.cancel()
         writerJob?.cancel()
         heartbeatJob?.cancel()
+        decodeJob?.cancel()
         outboundChannel?.close()
+        inboundH264Channel?.close()
         highRttStreak = 0
         lowRttStreak = 0
 
-        val channel = Channel<Pair<PacketType, ByteArray>>(capacity = 64)
-        outboundChannel = channel
+        val outChan = Channel<Pair<PacketType, ByteArray>>(capacity = 64)
+        outboundChannel = outChan
+
+        val h264Chan = Channel<H264NalPacket>(capacity = 24)
+        inboundH264Channel = h264Chan
+
+        // Dedicated single-thread H.264 decode worker so MediaCodec never blocks TCP reader or heartbeats
+        decodeJob = scope.launch(decodeDispatcher) {
+            for (nal in h264Chan) {
+                if (!isActive) break
+                h264Decoder.decodeNal(nal)
+            }
+        }
 
         writerJob = scope.launch {
             runCatching {
-                for ((type, payload) in channel) {
+                for ((type, payload) in outChan) {
                     WireProtocol.writePacket(dos, type, payload, crypto)
                 }
             }.onFailure {
@@ -324,16 +437,23 @@ class P2PClientSession {
                     when (packet.type) {
                         PacketType.VIDEO_H264_NAL -> {
                             val nal = WireProtocol.decodeH264Nal(packet.payload)
-                            if (nal.width > 0 && nal.height > 0) {
-                                val nextDims = nal.width to nal.height
-                                if (_h264Dimensions.value != nextDims) {
-                                    _h264Dimensions.value = nextDims
-                                }
-                                if (_remoteFrame.value != null) {
-                                    _remoteFrame.value = null
+                            val nextDims = nal.width to nal.height
+                            if (_h264Dimensions.value != nextDims) {
+                                _h264Dimensions.value = nextDims
+                            }
+                            if (_remoteFrame.value != null) {
+                                _remoteFrame.value = null
+                            }
+                            if (!h264Chan.trySend(nal).isSuccess) {
+                                val isEssential = (nal.flags and (MediaCodec.BUFFER_FLAG_CODEC_CONFIG or MediaCodec.BUFFER_FLAG_KEY_FRAME)) != 0
+                                if (isEssential) {
+                                    // Drain stale queued NALs before queuing essential config/IDR
+                                    while (h264Chan.tryReceive().isSuccess) { }
+                                    h264Chan.trySend(nal)
+                                } else {
+                                    outChan.trySend(PacketType.IDR_SYNC_REQUEST to ByteArray(0))
                                 }
                             }
-                            h264Decoder.decodeNal(nal)
 
                             val isFramePicture = (nal.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0
                             if (isFramePicture) {
@@ -365,10 +485,17 @@ class P2PClientSession {
 
                         PacketType.VIDEO_FRAME -> {
                             val frame = WireProtocol.decodeVideoFrame(packet.payload)
+                            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                            BitmapFactory.decodeByteArray(frame.jpegBytes, 0, frame.jpegBytes.size, bounds)
+                            if (bounds.outWidth !in WireProtocol.MIN_VIDEO_DIM..WireProtocol.MAX_VIDEO_DIM ||
+                                bounds.outHeight !in WireProtocol.MIN_VIDEO_DIM..WireProtocol.MAX_VIDEO_DIM
+                            ) {
+                                continue
+                            }
                             val bmp = BitmapFactory.decodeByteArray(
                                 frame.jpegBytes,
                                 0,
-                                frame.jpegBytes.size
+                                frame.jpegBytes.size,
                             )
                             if (bmp != null) {
                                 if (_h264Dimensions.value != null) {
@@ -411,19 +538,42 @@ class P2PClientSession {
                         PacketType.HEARTBEAT_PONG -> {
                             val sentAt = WireProtocol.decodeTimestamp(packet.payload)
                             val rtt = (System.currentTimeMillis() - sentAt).coerceAtLeast(1L)
+                            rttAccumulatorMs += rtt
+                            rttSampleCount++
                             _telemetry.value = _telemetry.value.copy(rttMs = rtt)
                             maybeAdaptQuality(rtt)
                         }
 
                         PacketType.CLIPBOARD_SYNC -> {
-                            _incomingClipboard.tryEmit(String(packet.payload, Charsets.UTF_8))
+                            if (packet.payload.size <= WireProtocol.MAX_CLIPBOARD_BYTES) {
+                                _incomingClipboard.tryEmit(String(packet.payload, Charsets.UTF_8))
+                            }
+                        }
+
+                        PacketType.PERMISSION_UPDATE -> {
+                            val update = WireProtocol.decodePermissionUpdate(packet.payload)
+                            resumeContext = resumeContext?.copy(
+                                allowTouch = update.allowTouch,
+                                allowClipboard = update.allowClipboard,
+                            )
+                            val cur = _connectionState.value
+                            if (cur is ClientConnectionState.Connected) {
+                                _connectionState.value = cur.copy(
+                                    allowTouch = update.allowTouch,
+                                    allowClipboard = update.allowClipboard,
+                                )
+                            }
                         }
 
                         PacketType.SESSION_CLOSE -> {
                             closedByHostCleanly = true
+                            val endedResume = resumeContext
                             resumeContext = null
                             val reason = String(packet.payload, Charsets.UTF_8)
                                 .ifBlank { "Remote host ended the session." }
+                            if (endedResume != null) {
+                                emitControllerLog(endedResume, outcome = "HOST_DISCONNECTED")
+                            }
                             _sessionClosedEvent.tryEmit(reason)
                             break
                         }
@@ -435,9 +585,14 @@ class P2PClientSession {
 
             writerJob?.cancel()
             heartbeatJob?.cancel()
-            outboundChannel?.close()
+            decodeJob?.cancel()
+            outChan.close()
+            h264Chan.close()
             outboundChannel = null
-            closeSockets()
+            inboundH264Channel = null
+            if (!isUserDisconnecting.get()) {
+                closeSockets()
+            }
 
             val resume = resumeContext
             if (!closedByHostCleanly && !isUserDisconnecting.get() && resume != null) {
@@ -452,8 +607,11 @@ class P2PClientSession {
 
         heartbeatJob = scope.launch {
             while (isActive) {
-                channel.trySend(
-                    PacketType.HEARTBEAT_PING to WireProtocol.encodeTimestamp(System.currentTimeMillis())
+                outChan.trySend(
+                    PacketType.HEARTBEAT_PING to WireProtocol.encodeHeartbeatPing(
+                        timestampMs = System.currentTimeMillis(),
+                        lastRttMs = _telemetry.value.rttMs,
+                    )
                 )
                 delay(2_000L)
             }
@@ -485,7 +643,7 @@ class P2PClientSession {
                 val reconnected = runCatching {
                     val sock = Socket()
                     sock.tcpNoDelay = true
-                    sock.soTimeout = 10_000
+                    sock.soTimeout = 8_000
                     sock.connect(InetSocketAddress(currentResume.host, currentResume.port), 5_000)
                     val dis = DataInputStream(BufferedInputStream(sock.getInputStream()))
                     val dos = DataOutputStream(BufferedOutputStream(sock.getOutputStream()))
@@ -496,6 +654,22 @@ class P2PClientSession {
                         return@runCatching ReconnectOutcome.RETRY
                     }
                     val challenge = WireProtocol.decodeAuthChallenge(challengePkt.payload)
+                    val sigValid = CryptoAuth.verifyChallengeSignature(
+                        hostIdentityPublicKeyEncoded = challenge.hostIdentityPublicKey,
+                        signatureBytes = challenge.hostSignature,
+                        hostDeskId = challenge.hostDeskId,
+                        nonceHex = challenge.nonceHex,
+                        unattendedSaltHex = challenge.unattendedSaltHex,
+                        hostEcdhPublicKey = challenge.hostEcdhPublicKey,
+                    )
+                    val newFp = CryptoAuth.computePublicKeyFingerprint(challenge.hostIdentityPublicKey)
+                    if (!sigValid || challenge.hostEcdhPublicKey.isEmpty() ||
+                        (currentResume.hostFingerprint.isNotBlank() &&
+                            !CryptoAuth.constantTimeEquals(currentResume.hostFingerprint, newFp))
+                    ) {
+                        sock.close()
+                        return@runCatching ReconnectOutcome.FATAL("Host identity verification failed on reconnect.")
+                    }
 
                     val modeToUse: AuthMode
                     val keyMaterial: String
@@ -516,10 +690,16 @@ class P2PClientSession {
                         return@runCatching ReconnectOutcome.FATAL("Reconnect token expired.")
                     }
 
-                    val clientEcdhPair = if (challenge.hostEcdhPublicKey.isNotEmpty()) {
-                        runCatching { CryptoAuth.generateEphemeralEcKeyPair() }.getOrNull()
-                    } else null
-                    val proof = CryptoAuth.computeChallengeProof(keyMaterial, challenge.nonceHex)
+                    val clientEcdhPair = CryptoAuth.generateEphemeralEcKeyPair()
+                    val clientEcdhPub = clientEcdhPair.public.encoded
+                    val proof = CryptoAuth.computeBoundChallengeProof(
+                        secretKeyMaterial = keyMaterial,
+                        nonceHex = challenge.nonceHex,
+                        hostDeskId = challenge.hostDeskId,
+                        clientDeskId = currentResume.clientDeskId,
+                        hostEcdhPublicKey = challenge.hostEcdhPublicKey,
+                        clientEcdhPublicKey = clientEcdhPub,
+                    )
                     WireProtocol.writePacket(
                         dos,
                         PacketType.AUTH_RESPONSE,
@@ -529,20 +709,39 @@ class P2PClientSession {
                                 proofHex = proof,
                                 clientName = currentResume.clientName,
                                 clientDeskId = currentResume.clientDeskId,
-                                clientEcdhPublicKey = clientEcdhPair?.public?.encoded ?: ByteArray(0),
+                                clientEcdhPublicKey = clientEcdhPub,
                             )
                         )
                     )
 
-                    val resultPkt = WireProtocol.readPacket(dis)
-                    if (resultPkt.type != PacketType.AUTH_RESULT) {
-                        sock.close()
-                        return@runCatching ReconnectOutcome.RETRY
+                    val expectedCrypto = CryptoAuth.deriveSessionCryptoBox(
+                        ownPrivateKey = clientEcdhPair.private,
+                        peerPublicKeyEncoded = challenge.hostEcdhPublicKey,
+                        nonceHex = challenge.nonceHex,
+                        authKeyMaterial = keyMaterial,
+                        hostEcdhPublicKey = challenge.hostEcdhPublicKey,
+                        clientEcdhPublicKey = clientEcdhPub,
+                        isHost = false,
+                    )
+
+                    val rawResultPkt = WireProtocol.readRawPacket(dis)
+                    val result: AuthResultPacket = when (rawResultPkt.type) {
+                        PacketType.ENCRYPTED_AUTH_RESULT -> {
+                            WireProtocol.decodeAuthResult(expectedCrypto.decrypt(rawResultPkt.payload))
+                        }
+                        PacketType.AUTH_RESULT -> {
+                            val res = WireProtocol.decodeAuthResult(rawResultPkt.payload)
+                            require(!res.accepted) { "Refusing unencrypted AUTH_RESULT on reconnect" }
+                            res
+                        }
+                        else -> {
+                            sock.close()
+                            return@runCatching ReconnectOutcome.RETRY
+                        }
                     }
-                    val result = WireProtocol.decodeAuthResult(resultPkt.payload)
+
                     if (!result.accepted) {
                         sock.close()
-                        // If reconnect token expired on an unattended host, retry once with unattended secret
                         if (modeToUse == AuthMode.RECONNECT_TOKEN &&
                             currentResume.initialMode == AuthMode.UNATTENDED &&
                             currentResume.initialSecret.isNotBlank()
@@ -555,28 +754,17 @@ class P2PClientSession {
                         )
                     }
 
-                    val crypto = if (clientEcdhPair != null && challenge.hostEcdhPublicKey.isNotEmpty()) {
-                        runCatching {
-                            CryptoAuth.deriveSessionCryptoBox(
-                                ownPrivateKey = clientEcdhPair.private,
-                                peerPublicKeyEncoded = challenge.hostEcdhPublicKey,
-                                nonceHex = challenge.nonceHex,
-                                isHost = false,
-                            )
-                        }.getOrNull()
-                    } else null
-
                     sock.soTimeout = 15_000
                     socket = sock
                     input = dis
                     output = dos
-                    sessionCryptoBox = crypto
+                    sessionCryptoBox = expectedCrypto
 
                     val refreshed = currentResume.copy(
                         reconnectTokenHex = result.reconnectTokenHex.ifBlank { currentResume.reconnectTokenHex },
                         allowTouch = result.allowTouch,
                         allowClipboard = result.allowClipboard,
-                        e2eEncrypted = crypto != null,
+                        e2eEncrypted = true,
                     )
                     resumeContext = refreshed
                     _connectionState.value = ClientConnectionState.Connected(
@@ -585,9 +773,10 @@ class P2PClientSession {
                         targetHost = refreshed.host,
                         allowTouch = result.allowTouch,
                         allowClipboard = result.allowClipboard,
-                        e2eEncrypted = crypto != null,
+                        e2eEncrypted = true,
+                        hostFingerprint = currentResume.hostFingerprint,
                     )
-                    startStreamLoops(dis, dos, crypto)
+                    startStreamLoops(dis, dos, expectedCrypto)
                     ReconnectOutcome.SUCCESS
                 }.getOrElse {
                     ReconnectOutcome.RETRY
@@ -597,6 +786,7 @@ class P2PClientSession {
                     ReconnectOutcome.SUCCESS -> return@launch
                     is ReconnectOutcome.FATAL -> {
                         if (!isUserDisconnecting.get()) {
+                            emitControllerLog(currentResume, outcome = "RECONNECT_FAILED")
                             _sessionClosedEvent.tryEmit(reconnected.reason)
                         }
                         break
@@ -607,6 +797,7 @@ class P2PClientSession {
 
             if (!isUserDisconnecting.get()) {
                 resumeContext = null
+                emitControllerLog(currentResume, outcome = "RECONNECT_FAILED")
                 h264Decoder.resetSession()
                 _h264Dimensions.value = null
                 _remoteFrame.value = null
@@ -614,6 +805,24 @@ class P2PClientSession {
                 _sessionClosedEvent.tryEmit("Unable to reconnect over Tailscale after ${delaysMs.size} attempts.")
             }
         }
+    }
+
+    private fun emitControllerLog(resume: ResumeContext, outcome: String) {
+        val duration = if (activeSessionStartMs > 0L) {
+            ((System.currentTimeMillis() - activeSessionStartMs) / 1000L).coerceAtLeast(1L)
+        } else 0L
+        val avgRtt = if (rttSampleCount > 0L) rttAccumulatorMs / rttSampleCount else _telemetry.value.rttMs
+        _sessionFinishedLog.tryEmit(
+            ClientSessionLogEvent(
+                hostName = resume.hostName,
+                targetHost = resume.host,
+                authMethod = activeAuthMethodLabel,
+                startedAtMs = activeSessionStartMs.takeIf { it > 0L } ?: System.currentTimeMillis(),
+                durationSeconds = duration,
+                avgRttMs = avgRtt,
+                outcome = outcome,
+            )
+        )
     }
 
     private sealed interface ReconnectOutcome {
@@ -666,7 +875,10 @@ class P2PClientSession {
 
     fun sendClipboard(text: String) {
         if (text.isEmpty()) return
-        outboundChannel?.trySend(PacketType.CLIPBOARD_SYNC to text.toByteArray(Charsets.UTF_8))
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        if (bytes.size <= WireProtocol.MAX_CLIPBOARD_BYTES) {
+            outboundChannel?.trySend(PacketType.CLIPBOARD_SYNC to bytes)
+        }
     }
 
     fun setQualityPreset(preset: StreamQualityPreset) {
@@ -687,16 +899,29 @@ class P2PClientSession {
 
     fun disconnect(silent: Boolean = false) {
         isUserDisconnecting.set(true)
+        val activeResume = resumeContext
+        if (!silent && activeResume != null) {
+            emitControllerLog(activeResume, outcome = "COMPLETED")
+        }
         resumeContext = null
         reconnectJob?.cancel()
         reconnectJob = null
+        val sock = socket
+        val inp = input
         val dos = output
         val crypto = sessionCryptoBox
+        socket = null
+        input = null
+        output = null
+        sessionCryptoBox = null
         readerJob?.cancel()
         writerJob?.cancel()
         heartbeatJob?.cancel()
+        decodeJob?.cancel()
         outboundChannel?.close()
         outboundChannel = null
+        inboundH264Channel?.close()
+        inboundH264Channel = null
         if (dos != null) {
             scope.launch {
                 runCatching {
@@ -707,17 +932,20 @@ class P2PClientSession {
                         crypto,
                     )
                 }
-                closeSockets()
+                runCatching { inp?.close() }
+                runCatching { dos.close() }
+                runCatching { sock?.close() }
             }
         } else {
-            closeSockets()
+            runCatching { inp?.close() }
+            runCatching { sock?.close() }
         }
         h264Decoder.resetSession()
         _h264Dimensions.value = null
         _remoteFrame.value = null
         _telemetry.value = SessionTelemetry()
         activeChallenge = null
-        sessionCryptoBox = null
+        activeHostFingerprint = ""
         if (!silent) {
             _connectionState.value = ClientConnectionState.Idle
         }
@@ -733,7 +961,9 @@ class P2PClientSession {
         sessionCryptoBox = null
     }
 
-    private class H264SurfaceDecoder {
+    internal class H264SurfaceDecoder(
+        private val onRequestIdrSync: () -> Unit = {},
+    ) {
         private val lock = Any()
         private var surface: Surface? = null
         private var codec: MediaCodec? = null
@@ -783,8 +1013,26 @@ class P2PClientSession {
             }
         }
 
+        /**
+         * Pure helper for unit testing buffer capacity enforcement cleanly.
+         */
+        internal fun safeWriteToInputBuffer(inBuf: ByteBuffer, nalBytes: ByteArray): Boolean {
+            inBuf.clear()
+            if (nalBytes.size > inBuf.remaining()) {
+                return false
+            }
+            inBuf.put(nalBytes)
+            return true
+        }
+
         fun decodeNal(packet: H264NalPacket) {
             if (packet.nalBytes.isEmpty()) return
+            if (packet.width !in WireProtocol.MIN_VIDEO_DIM..WireProtocol.MAX_VIDEO_DIM ||
+                packet.height !in WireProtocol.MIN_VIDEO_DIM..WireProtocol.MAX_VIDEO_DIM
+            ) {
+                return
+            }
+
             val isConfig = (packet.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
             val isKey = (packet.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
 
@@ -794,7 +1042,6 @@ class P2PClientSession {
                 }
                 val targetW = packet.width
                 val targetH = packet.height
-                if (targetW <= 0 || targetH <= 0) return
 
                 val activeSurface = surface
                 if (activeSurface == null || !activeSurface.isValid) {
@@ -810,7 +1057,6 @@ class P2PClientSession {
 
                 val mc = codec ?: return
                 if (!hasReceivedSyncOrConfig && !isConfig && !isKey) {
-                    // Wait cleanly for SPS/PPS or IDR sync frame before decoding inter-frames
                     return
                 }
                 if (isConfig || isKey) {
@@ -822,8 +1068,13 @@ class P2PClientSession {
                     if (inIdx >= 0) {
                         val inBuf = mc.getInputBuffer(inIdx)
                         if (inBuf != null) {
-                            inBuf.clear()
-                            inBuf.put(packet.nalBytes)
+                            if (!safeWriteToInputBuffer(inBuf, packet.nalBytes)) {
+                                // Oversized NAL would overflow input buffer: drop & request IDR cleanly
+                                mc.queueInputBuffer(inIdx, 0, 0, packet.presentationTimeUs, 0)
+                                hasReceivedSyncOrConfig = false
+                                onRequestIdrSync()
+                                return
+                            }
                             mc.queueInputBuffer(
                                 inIdx,
                                 0,
@@ -848,6 +1099,7 @@ class P2PClientSession {
                 } catch (_: Throwable) {
                     releaseCodecLocked()
                     hasReceivedSyncOrConfig = false
+                    onRequestIdrSync()
                 }
             }
         }
@@ -855,9 +1107,7 @@ class P2PClientSession {
         private fun configureCodecLocked(width: Int, height: Int, targetSurface: Surface) {
             runCatching {
                 val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                        setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-                    }
+                    setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                     latestCodecConfig?.let { cfg ->
                         setByteBuffer("csd-0", ByteBuffer.wrap(cfg))
                     }

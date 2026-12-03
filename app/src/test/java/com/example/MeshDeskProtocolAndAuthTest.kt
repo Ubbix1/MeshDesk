@@ -5,11 +5,16 @@ import com.example.network.AuthMode
 import com.example.network.AuthResponsePacket
 import com.example.network.AuthResultPacket
 import com.example.network.InviteCodeCodec
+import com.example.network.P2PClientSession
 import com.example.network.RemoteInputAction
 import com.example.network.RemoteInputEvent
 import com.example.network.TailscaleInterfaceScanner
 import com.example.network.WireProtocol
 import com.example.security.CryptoAuth
+import com.example.security.InMemoryDeviceIdentitySigner
+import com.example.security.KeystoreSecretCipher
+import com.example.security.SecretCipherBackend
+import java.nio.ByteBuffer
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -167,17 +172,24 @@ class MeshDeskProtocolAndAuthTest {
         val hostPair = CryptoAuth.generateEphemeralEcKeyPair()
         val clientPair = CryptoAuth.generateEphemeralEcKeyPair()
         val nonce = CryptoAuth.generateNonceHex()
+        val authKeyMaterial = "654321"
 
         val hostBox = CryptoAuth.deriveSessionCryptoBox(
             ownPrivateKey = hostPair.private,
             peerPublicKeyEncoded = clientPair.public.encoded,
             nonceHex = nonce,
+            authKeyMaterial = authKeyMaterial,
+            hostEcdhPublicKey = hostPair.public.encoded,
+            clientEcdhPublicKey = clientPair.public.encoded,
             isHost = true,
         )
         val clientBox = CryptoAuth.deriveSessionCryptoBox(
             ownPrivateKey = clientPair.private,
             peerPublicKeyEncoded = hostPair.public.encoded,
             nonceHex = nonce,
+            authKeyMaterial = authKeyMaterial,
+            hostEcdhPublicKey = hostPair.public.encoded,
+            clientEcdhPublicKey = clientPair.public.encoded,
             isHost = false,
         )
 
@@ -211,6 +223,135 @@ class MeshDeskProtocolAndAuthTest {
             tamperFailed = true
         }
         assertTrue("Tampered ciphertext must fail GCM authentication", tamperFailed)
+
+        // Mismatched authKeyMaterial (MITM key-substitution attempt) must fail decryption
+        val wrongKeyBox = CryptoAuth.deriveSessionCryptoBox(
+            ownPrivateKey = clientPair.private,
+            peerPublicKeyEncoded = hostPair.public.encoded,
+            nonceHex = nonce,
+            authKeyMaterial = "999999",
+            hostEcdhPublicKey = hostPair.public.encoded,
+            clientEcdhPublicKey = clientPair.public.encoded,
+            isHost = false,
+        )
+        val hostCipher = hostBox.encrypt("secret-auth-result".toByteArray())
+        var mitmFailed = false
+        try {
+            wrongKeyBox.decrypt(hostCipher)
+        } catch (_: Throwable) {
+            mitmFailed = true
+        }
+        assertTrue("Mismatched credential binding must reject ECDH decryption", mitmFailed)
+    }
+
+    @Test
+    fun pbkdf2AndPasswordLengthAndEcdsaChallengeVerificationWorkCorrectly() {
+        assertFalse(CryptoAuth.isValidUnattendedPassword("123456789"))
+        assertTrue(CryptoAuth.isValidUnattendedPassword("1234567890"))
+
+        val salt = CryptoAuth.generateSaltHex()
+        val verifier = CryptoAuth.deriveUnattendedVerifier("StrongPass!2026", salt)
+        assertTrue(verifier.startsWith("pbkdf2v2:"))
+        assertEquals(verifier, CryptoAuth.deriveUnattendedVerifier("StrongPass!2026", salt))
+
+        val signer = InMemoryDeviceIdentitySigner()
+        val hostEcdh = CryptoAuth.generateEphemeralEcKeyPair().public.encoded
+        val nonce = CryptoAuth.generateNonceHex()
+        val transcript = CryptoAuth.buildChallengeSignatureTranscript(
+            hostDeskId = "100 200 300",
+            nonceHex = nonce,
+            unattendedSaltHex = salt,
+            hostEcdhPublicKey = hostEcdh,
+        )
+        val sig = signer.sign(transcript)
+
+        assertTrue(
+            CryptoAuth.verifyChallengeSignature(
+                hostIdentityPublicKeyEncoded = signer.publicKeyEncoded,
+                signatureBytes = sig,
+                hostDeskId = "100 200 300",
+                nonceHex = nonce,
+                unattendedSaltHex = salt,
+                hostEcdhPublicKey = hostEcdh,
+            )
+        )
+        // Tamper ECDH public key -> signature must reject
+        val tamperedEcdh = hostEcdh.copyOf().apply { this[0] = (this[0].toInt() xor 0x01).toByte() }
+        assertFalse(
+            CryptoAuth.verifyChallengeSignature(
+                hostIdentityPublicKeyEncoded = signer.publicKeyEncoded,
+                signatureBytes = sig,
+                hostDeskId = "100 200 300",
+                nonceHex = nonce,
+                unattendedSaltHex = salt,
+                hostEcdhPublicKey = tamperedEcdh,
+            )
+        )
+    }
+
+    @Test
+    fun keystoreCipherFailsClosedWhenKeystoreUnavailable() {
+        val prevBackend = KeystoreSecretCipher.backend
+        try {
+            KeystoreSecretCipher.backend = object : SecretCipherBackend {
+                override fun getOrCreateKey(): javax.crypto.SecretKey = error("Keystore locked")
+            }
+            val encRes = KeystoreSecretCipher.encryptOrFail("tskey-api-secret")
+            assertTrue("Keystore encryption failure must fail closed", encRes.isFailure)
+
+            val decRes = KeystoreSecretCipher.decryptOrFail("enc:bad:payload")
+            assertTrue("Keystore decryption failure must fail closed", decRes.isFailure)
+
+            val plaintextDecRes = KeystoreSecretCipher.decryptOrFail("legacy-plaintext-token")
+            assertTrue("Unencrypted prefix must fail closed", plaintextDecRes.isFailure)
+
+            // Blank string still passes without invoking Keystore
+            assertEquals("", KeystoreSecretCipher.encryptOrFail("").getOrThrow())
+            assertEquals("", KeystoreSecretCipher.decryptOrFail("").getOrThrow())
+        } finally {
+            KeystoreSecretCipher.backend = prevBackend
+        }
+    }
+
+    @Test
+    fun wireProtocolRejectsInvalidDimensionsOversizedInputAndBufferOverflow() {
+        var dimRejected = false
+        try {
+            WireProtocol.encodeH264Nal(0, 1080, 0, 100L, byteArrayOf(1, 2, 3))
+        } catch (_: IllegalArgumentException) {
+            dimRejected = true
+        }
+        assertTrue("Zero video width must be rejected", dimRejected)
+
+        // encodeInputEvent safely truncates oversized text to <= MAX_INPUT_TEXT_BYTES
+        val hugeText = "a".repeat(WireProtocol.MAX_INPUT_TEXT_BYTES + 10)
+        val encodedTruncated = WireProtocol.encodeInputEvent(RemoteInputEvent(RemoteInputAction.KEY_TEXT, text = hugeText))
+        val decodedTruncated = WireProtocol.decodeInputEvent(encodedTruncated)
+        assertEquals(WireProtocol.MAX_INPUT_TEXT_BYTES, decodedTruncated.text.toByteArray(Charsets.UTF_8).size)
+
+        // decodeInputEvent must reject forged wire payloads declaring textLen > MAX_INPUT_TEXT_BYTES
+        val forgedBaos = java.io.ByteArrayOutputStream()
+        java.io.DataOutputStream(forgedBaos).use { out ->
+            out.writeUTF(RemoteInputAction.KEY_TEXT.name)
+            out.writeFloat(0f)
+            out.writeFloat(0f)
+            out.writeFloat(0f)
+            out.writeFloat(0f)
+            out.writeLong(0L)
+            out.writeInt(WireProtocol.MAX_INPUT_TEXT_BYTES + 1)
+        }
+        var forgedTextRejected = false
+        try {
+            WireProtocol.decodeInputEvent(forgedBaos.toByteArray())
+        } catch (_: IllegalArgumentException) {
+            forgedTextRejected = true
+        }
+        assertTrue("Forged oversized KEY_TEXT packet must be rejected", forgedTextRejected)
+
+        // H.264 ByteBuffer bounds guard must return false without throwing BufferOverflowException
+        val smallBuf = ByteBuffer.allocate(8)
+        assertFalse(P2PClientSession.H264SurfaceDecoder().safeWriteToInputBuffer(smallBuf, ByteArray(16)))
+        assertTrue(P2PClientSession.H264SurfaceDecoder().safeWriteToInputBuffer(smallBuf, ByteArray(8)))
     }
 
     @Test

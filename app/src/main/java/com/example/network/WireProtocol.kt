@@ -18,7 +18,10 @@ enum class PacketType(val code: Byte) {
     HEARTBEAT_PING(0x08),
     HEARTBEAT_PONG(0x09),
     SESSION_CLOSE(0x0A),
-    VIDEO_H264_NAL(0x0B);
+    VIDEO_H264_NAL(0x0B),
+    ENCRYPTED_AUTH_RESULT(0x0C),
+    PERMISSION_UPDATE(0x0D),
+    IDR_SYNC_REQUEST(0x0E);
 
     companion object {
         fun fromCode(code: Byte): PacketType? = entries.firstOrNull { it.code == code }
@@ -80,6 +83,8 @@ data class AuthChallengePacket(
     val unattendedAvailable: Boolean,
     val unattendedSaltHex: String,
     val hostEcdhPublicKey: ByteArray = ByteArray(0),
+    val hostIdentityPublicKey: ByteArray = ByteArray(0),
+    val hostSignature: ByteArray = ByteArray(0),
 )
 
 data class AuthResponsePacket(
@@ -100,6 +105,11 @@ data class AuthResultPacket(
     val reconnectTokenHex: String = "",
 )
 
+data class PermissionUpdatePacket(
+    val allowTouch: Boolean,
+    val allowClipboard: Boolean,
+)
+
 data class VideoFramePacket(
     val width: Int,
     val height: Int,
@@ -114,6 +124,11 @@ data class H264NalPacket(
     val flags: Int,
     val presentationTimeUs: Long,
     val nalBytes: ByteArray,
+)
+
+data class HeartbeatPingPayload(
+    val timestampMs: Long,
+    val lastRttMs: Long = 0L,
 )
 
 data class RemoteInputEvent(
@@ -134,6 +149,12 @@ data class FramePacket(
 object WireProtocol {
 
     const val DEFAULT_PORT = 7070
+    const val MIN_VIDEO_DIM = 16
+    const val MAX_VIDEO_DIM = 8192
+    const val MAX_INPUT_TEXT_BYTES = 16 * 1024
+    const val MAX_CLIPBOARD_BYTES = 256 * 1024
+    const val MAX_H264_NAL_BYTES = 4 * 1024 * 1024
+    const val MAX_JPEG_FRAME_BYTES = 6 * 1024 * 1024
     private const val MAX_PACKET_BYTES = 8 * 1024 * 1024
 
     fun writePacket(
@@ -142,8 +163,11 @@ object WireProtocol {
         payload: ByteArray,
         cryptoBox: SessionCryptoBox? = null,
     ) {
-        val wirePayload = if (cryptoBox != null) cryptoBox.encrypt(payload) else payload
         synchronized(out) {
+            val wirePayload = if (cryptoBox != null) cryptoBox.encrypt(payload) else payload
+            require(wirePayload.size + 1 <= MAX_PACKET_BYTES) {
+                "Packet too large to transmit: ${wirePayload.size + 1}"
+            }
             out.writeInt(wirePayload.size + 1)
             out.writeByte(type.code.toInt())
             if (wirePayload.isNotEmpty()) {
@@ -157,6 +181,12 @@ object WireProtocol {
         input: DataInputStream,
         cryptoBox: SessionCryptoBox? = null,
     ): FramePacket {
+        val raw = readRawPacket(input)
+        val clearPayload = if (cryptoBox != null) cryptoBox.decrypt(raw.payload) else raw.payload
+        return FramePacket(raw.type, clearPayload)
+    }
+
+    fun readRawPacket(input: DataInputStream): FramePacket {
         val totalLen = input.readInt()
         require(totalLen in 1..MAX_PACKET_BYTES) { "Invalid packet length: $totalLen" }
         val typeByte = input.readByte()
@@ -167,22 +197,20 @@ object WireProtocol {
         if (payloadLen > 0) {
             input.readFully(rawPayload)
         }
-        val clearPayload = if (cryptoBox != null) cryptoBox.decrypt(rawPayload) else rawPayload
-        return FramePacket(type, clearPayload)
+        return FramePacket(type, rawPayload)
     }
 
     fun encodeAuthChallenge(packet: AuthChallengePacket): ByteArray {
         val baos = ByteArrayOutputStream()
         DataOutputStream(baos).use { out ->
-            out.writeUTF(packet.hostName)
-            out.writeUTF(packet.hostDeskId)
-            out.writeUTF(packet.nonceHex)
+            out.writeUTF(packet.hostName.take(128))
+            out.writeUTF(packet.hostDeskId.take(32))
+            out.writeUTF(packet.nonceHex.take(128))
             out.writeBoolean(packet.unattendedAvailable)
-            out.writeUTF(packet.unattendedSaltHex)
-            out.writeInt(packet.hostEcdhPublicKey.size)
-            if (packet.hostEcdhPublicKey.isNotEmpty()) {
-                out.write(packet.hostEcdhPublicKey)
-            }
+            out.writeUTF(packet.unattendedSaltHex.take(128))
+            writeByteBlock(out, packet.hostEcdhPublicKey)
+            writeByteBlock(out, packet.hostIdentityPublicKey)
+            writeByteBlock(out, packet.hostSignature)
         }
         return baos.toByteArray()
     }
@@ -194,15 +222,18 @@ object WireProtocol {
             val nonceHex = inp.readUTF()
             val unattendedAvailable = inp.readBoolean()
             val unattendedSaltHex = inp.readUTF()
-            val keyLen = if (inp.available() >= 4) inp.readInt() else 0
-            val hostKey = if (keyLen in 1..4096) ByteArray(keyLen).also { inp.readFully(it) } else ByteArray(0)
+            val hostEcdhKey = readByteBlock(inp, 4096)
+            val hostIdentityKey = readByteBlock(inp, 4096)
+            val hostSig = readByteBlock(inp, 4096)
             AuthChallengePacket(
                 hostName = hostName,
                 hostDeskId = hostDeskId,
                 nonceHex = nonceHex,
                 unattendedAvailable = unattendedAvailable,
                 unattendedSaltHex = unattendedSaltHex,
-                hostEcdhPublicKey = hostKey,
+                hostEcdhPublicKey = hostEcdhKey,
+                hostIdentityPublicKey = hostIdentityKey,
+                hostSignature = hostSig,
             )
         }
 
@@ -210,13 +241,10 @@ object WireProtocol {
         val baos = ByteArrayOutputStream()
         DataOutputStream(baos).use { out ->
             out.writeUTF(packet.authMode.wireValue)
-            out.writeUTF(packet.proofHex)
-            out.writeUTF(packet.clientName)
-            out.writeUTF(packet.clientDeskId)
-            out.writeInt(packet.clientEcdhPublicKey.size)
-            if (packet.clientEcdhPublicKey.isNotEmpty()) {
-                out.write(packet.clientEcdhPublicKey)
-            }
+            out.writeUTF(packet.proofHex.take(256))
+            out.writeUTF(packet.clientName.take(128))
+            out.writeUTF(packet.clientDeskId.take(32))
+            writeByteBlock(out, packet.clientEcdhPublicKey)
         }
         return baos.toByteArray()
     }
@@ -227,8 +255,7 @@ object WireProtocol {
             val proofHex = inp.readUTF()
             val clientName = inp.readUTF()
             val clientDeskId = inp.readUTF()
-            val keyLen = if (inp.available() >= 4) inp.readInt() else 0
-            val clientKey = if (keyLen in 1..4096) ByteArray(keyLen).also { inp.readFully(it) } else ByteArray(0)
+            val clientKey = readByteBlock(inp, 4096)
             AuthResponsePacket(
                 authMode = authMode,
                 proofHex = proofHex,
@@ -242,12 +269,12 @@ object WireProtocol {
         val baos = ByteArrayOutputStream()
         DataOutputStream(baos).use { out ->
             out.writeBoolean(packet.accepted)
-            out.writeUTF(packet.reason)
+            out.writeUTF(packet.reason.take(512))
             out.writeBoolean(packet.allowTouch)
             out.writeBoolean(packet.allowClipboard)
             out.writeInt(packet.screenWidth)
             out.writeInt(packet.screenHeight)
-            out.writeUTF(packet.reconnectTokenHex)
+            out.writeUTF(packet.reconnectTokenHex.take(256))
         }
         return baos.toByteArray()
     }
@@ -272,6 +299,20 @@ object WireProtocol {
             )
         }
 
+    fun encodePermissionUpdate(packet: PermissionUpdatePacket): ByteArray =
+        ByteArray(2).apply {
+            this[0] = if (packet.allowTouch) 1 else 0
+            this[1] = if (packet.allowClipboard) 1 else 0
+        }
+
+    fun decodePermissionUpdate(bytes: ByteArray): PermissionUpdatePacket {
+        require(bytes.size >= 2) { "Invalid permission update payload" }
+        return PermissionUpdatePacket(
+            allowTouch = bytes[0].toInt() != 0,
+            allowClipboard = bytes[1].toInt() != 0,
+        )
+    }
+
     fun encodeVideoFrame(
         width: Int,
         height: Int,
@@ -279,6 +320,9 @@ object WireProtocol {
         timestampMs: Long,
         jpegBytes: ByteArray,
     ): ByteArray {
+        require(width in MIN_VIDEO_DIM..MAX_VIDEO_DIM) { "Invalid video frame width: $width" }
+        require(height in MIN_VIDEO_DIM..MAX_VIDEO_DIM) { "Invalid video frame height: $height" }
+        require(jpegBytes.size <= MAX_JPEG_FRAME_BYTES) { "JPEG frame exceeds max limit: ${jpegBytes.size}" }
         val buffer = ByteBuffer.allocate(20 + jpegBytes.size)
         buffer.putInt(width)
         buffer.putInt(height)
@@ -289,11 +333,17 @@ object WireProtocol {
     }
 
     fun decodeVideoFrame(bytes: ByteArray): VideoFramePacket {
+        require(bytes.size >= 20) { "Video frame packet too short: ${bytes.size}" }
         val buffer = ByteBuffer.wrap(bytes)
         val width = buffer.int
         val height = buffer.int
         val rotation = buffer.int
         val timestamp = buffer.long
+        require(width in MIN_VIDEO_DIM..MAX_VIDEO_DIM) { "Out-of-bounds video width: $width" }
+        require(height in MIN_VIDEO_DIM..MAX_VIDEO_DIM) { "Out-of-bounds video height: $height" }
+        require(buffer.remaining() in 1..MAX_JPEG_FRAME_BYTES) {
+            "Invalid JPEG payload size: ${buffer.remaining()}"
+        }
         val jpeg = ByteArray(buffer.remaining())
         buffer.get(jpeg)
         return VideoFramePacket(width, height, rotation, timestamp, jpeg)
@@ -306,6 +356,9 @@ object WireProtocol {
         presentationTimeUs: Long,
         nalBytes: ByteArray,
     ): ByteArray {
+        require(width in MIN_VIDEO_DIM..MAX_VIDEO_DIM) { "Invalid H.264 width: $width" }
+        require(height in MIN_VIDEO_DIM..MAX_VIDEO_DIM) { "Invalid H.264 height: $height" }
+        require(nalBytes.size <= MAX_H264_NAL_BYTES) { "H.264 NAL exceeds max size: ${nalBytes.size}" }
         val buffer = ByteBuffer.allocate(20 + nalBytes.size)
         buffer.putInt(width)
         buffer.putInt(height)
@@ -316,46 +369,109 @@ object WireProtocol {
     }
 
     fun decodeH264Nal(bytes: ByteArray): H264NalPacket {
+        require(bytes.size >= 20) { "H.264 NAL packet too short: ${bytes.size}" }
         val buffer = ByteBuffer.wrap(bytes)
         val width = buffer.int
         val height = buffer.int
         val flags = buffer.int
         val ptsUs = buffer.long
+        require(width in MIN_VIDEO_DIM..MAX_VIDEO_DIM) { "Out-of-bounds H.264 width: $width" }
+        require(height in MIN_VIDEO_DIM..MAX_VIDEO_DIM) { "Out-of-bounds H.264 height: $height" }
+        require(buffer.remaining() in 1..MAX_H264_NAL_BYTES) {
+            "Invalid H.264 NAL size: ${buffer.remaining()}"
+        }
         val nal = ByteArray(buffer.remaining())
         buffer.get(nal)
         return H264NalPacket(width, height, flags, ptsUs, nal)
     }
 
     fun encodeInputEvent(event: RemoteInputEvent): ByteArray {
+        val rawText = event.text.toByteArray(Charsets.UTF_8)
+        val boundedText = if (rawText.size <= MAX_INPUT_TEXT_BYTES) {
+            rawText
+        } else {
+            truncateUtf8(event.text, MAX_INPUT_TEXT_BYTES)
+        }
         val baos = ByteArrayOutputStream()
         DataOutputStream(baos).use { out ->
             out.writeUTF(event.action.name)
-            out.writeFloat(event.normX)
-            out.writeFloat(event.normY)
-            out.writeFloat(event.endNormX)
-            out.writeFloat(event.endNormY)
-            out.writeLong(event.durationMs)
-            out.writeUTF(event.text)
+            out.writeFloat(event.normX.coerceIn(0f, 1f))
+            out.writeFloat(event.normY.coerceIn(0f, 1f))
+            out.writeFloat(event.endNormX.coerceIn(0f, 1f))
+            out.writeFloat(event.endNormY.coerceIn(0f, 1f))
+            out.writeLong(event.durationMs.coerceIn(0L, 10_000L))
+            out.writeInt(boundedText.size)
+            if (boundedText.isNotEmpty()) {
+                out.write(boundedText)
+            }
         }
         return baos.toByteArray()
     }
 
     fun decodeInputEvent(bytes: ByteArray): RemoteInputEvent =
         DataInputStream(ByteArrayInputStream(bytes)).use { inp ->
+            val action = RemoteInputAction.valueOf(inp.readUTF())
+            val normX = inp.readFloat().coerceIn(0f, 1f)
+            val normY = inp.readFloat().coerceIn(0f, 1f)
+            val endNormX = inp.readFloat().coerceIn(0f, 1f)
+            val endNormY = inp.readFloat().coerceIn(0f, 1f)
+            val durationMs = inp.readLong().coerceIn(0L, 10_000L)
+            val textLen = inp.readInt()
+            require(textLen in 0..MAX_INPUT_TEXT_BYTES) { "Invalid input text length: $textLen" }
+            val textBytes = ByteArray(textLen)
+            if (textLen > 0) {
+                inp.readFully(textBytes)
+            }
             RemoteInputEvent(
-                action = RemoteInputAction.valueOf(inp.readUTF()),
-                normX = inp.readFloat(),
-                normY = inp.readFloat(),
-                endNormX = inp.readFloat(),
-                endNormY = inp.readFloat(),
-                durationMs = inp.readLong(),
-                text = inp.readUTF(),
+                action = action,
+                normX = normX,
+                normY = normY,
+                endNormX = endNormX,
+                endNormY = endNormY,
+                durationMs = durationMs,
+                text = String(textBytes, Charsets.UTF_8),
             )
         }
+
+    fun encodeHeartbeatPing(timestampMs: Long, lastRttMs: Long = 0L): ByteArray =
+        ByteBuffer.allocate(16).putLong(timestampMs).putLong(lastRttMs).array()
+
+    fun decodeHeartbeat(bytes: ByteArray): HeartbeatPingPayload {
+        require(bytes.size >= 8) { "Invalid heartbeat payload" }
+        val buf = ByteBuffer.wrap(bytes)
+        val ts = buf.long
+        val rtt = if (buf.remaining() >= 8) buf.long.coerceAtLeast(0L) else 0L
+        return HeartbeatPingPayload(timestampMs = ts, lastRttMs = rtt)
+    }
 
     fun encodeTimestamp(ts: Long): ByteArray =
         ByteBuffer.allocate(8).putLong(ts).array()
 
     fun decodeTimestamp(bytes: ByteArray): Long =
-        ByteBuffer.wrap(bytes).long
+        decodeHeartbeat(bytes).timestampMs
+
+    private fun writeByteBlock(out: DataOutputStream, data: ByteArray) {
+        out.writeInt(data.size)
+        if (data.isNotEmpty()) {
+            out.write(data)
+        }
+    }
+
+    private fun readByteBlock(inp: DataInputStream, maxBytes: Int): ByteArray {
+        if (inp.available() < 4) return ByteArray(0)
+        val len = inp.readInt()
+        require(len in 0..maxBytes) { "Byte block length out of bounds: $len" }
+        if (len == 0) return ByteArray(0)
+        return ByteArray(len).also { inp.readFully(it) }
+    }
+
+    private fun truncateUtf8(input: String, maxBytes: Int): ByteArray {
+        var end = input.length
+        while (end > 0) {
+            val candidate = input.substring(0, end).toByteArray(Charsets.UTF_8)
+            if (candidate.size <= maxBytes) return candidate
+            end = (end * maxBytes / candidate.size).coerceAtMost(end - 1)
+        }
+        return ByteArray(0)
+    }
 }

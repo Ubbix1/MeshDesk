@@ -7,14 +7,19 @@
     <string name="host_notification_channel_desc">Active status and instant stop control while sharing your screen with an authenticated peer.</string>
     <string name="host_notification_title">MeshDesk Host Active</string>
     <string name="host_notification_waiting">Waiting for authenticated Tailscale peer on port %1$d</string>
+    <string name="host_notification_paused_tailscale">Tailscale disconnected — host listener paused</string>
     <string name="host_notification_streaming">Streaming screen to %1$s (%2$s)</string>
     <string name="action_stop_sharing">Stop Sharing</string>
+    <string name="incoming_notification_channel_name">Incoming Remote Requests</string>
+    <string name="incoming_notification_channel_desc">High-priority prompts when an authenticated peer requests control of your device.</string>
+    <string name="incoming_notification_title">Incoming MeshDesk Session</string>
+    <string name="incoming_notification_body">%1$s (%2$s) wants to view and control your screen.</string>
+    <string name="action_accept_incoming">Accept</string>
+    <string name="action_decline_incoming">Decline</string>
     <string name="nav_home">Desk</string>
     <string name="nav_tailnet">Tailnet</string>
     <string name="nav_history">Activity</string>
     <string name="nav_security">Security</string>
     <string name="accessibility_disclosure_title">Remote Touch Control Permission</string>
     <string name="accessibility_disclosure_body">MeshDesk uses Android AccessibilityService exclusively to execute touch taps, drags, and system navigation (Back, Home, Recents) sent by a peer you explicitly authorize via PIN or Unattended Password.\n\nMeshDesk never reads passwords, screen text, or accessibility events for tracking, and only dispatches gestures while a remote session is active and Touch Control is granted.</string>
-    <string name="error_invalid_address">Enter a valid Tailscale IP (100.x.y.z), LAN IP, or hostname.</string>
-    <string name="error_empty_pin">Enter the 6-digit Session PIN or Unattended Password.</string>
 </resources>

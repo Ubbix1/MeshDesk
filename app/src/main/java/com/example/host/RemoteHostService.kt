@@ -32,6 +32,7 @@ import androidx.core.app.NotificationCompat
 import com.example.MainActivity
 import com.example.R
 import com.example.data.MeshDeskContainer
+import com.example.network.PendingIncomingRequest
 import com.example.network.StreamQualityPreset
 import com.example.network.TailscaleInterfaceScanner
 import com.example.network.WireProtocol
@@ -47,7 +48,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class RemoteHostService : Service() {
 
@@ -68,7 +71,11 @@ class RemoteHostService : Service() {
     private var captureThread: HandlerThread? = null
     private var captureHandler: Handler? = null
     private var statusObserverJob: Job? = null
+    private var incomingObserverJob: Job? = null
+    private var networkRebindJob: Job? = null
     private var displayManager: DisplayManager? = null
+    private var activeBoundIp: String? = null
+    private var activeBoundPort: Int = WireProtocol.DEFAULT_PORT
 
     private var reusablePaddedBitmap: Bitmap? = null
     private var reusableCroppedBitmap: Bitmap? = null
@@ -133,6 +140,28 @@ class RemoteHostService : Service() {
                 stopHostingAndSelf()
                 return START_NOT_STICKY
             }
+            ACTION_ACCEPT_INCOMING -> {
+                val container = MeshDeskContainer.get(applicationContext)
+                val touchAllowed = RemoteInputAccessibilityService.isRunning.value
+                val clipboardAllowed = container.defaultAllowClipboard()
+                container.serverHost.resolveIncomingRequest(
+                    accepted = true,
+                    allowTouch = touchAllowed,
+                    allowClipboard = clipboardAllowed,
+                )
+                cancelIncomingRequestNotification()
+                return START_NOT_STICKY
+            }
+            ACTION_DECLINE_INCOMING -> {
+                val container = MeshDeskContainer.get(applicationContext)
+                container.serverHost.resolveIncomingRequest(
+                    accepted = false,
+                    allowTouch = false,
+                    allowClipboard = false,
+                )
+                cancelIncomingRequestNotification()
+                return START_NOT_STICKY
+            }
             ACTION_START -> {
                 isStopping.set(false)
                 val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
@@ -147,111 +176,181 @@ class RemoteHostService : Service() {
                 val notification = buildNotification(
                     text = getString(R.string.host_notification_waiting, port)
                 )
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    startForeground(
-                        NOTIFICATION_ID,
-                        notification,
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-                    )
-                } else {
-                    startForeground(NOTIFICATION_ID, notification)
-                }
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                )
 
                 if (resultCode != Activity.RESULT_OK || resultData == null) {
                     stopHostingAndSelf()
                     return START_NOT_STICKY
                 }
 
-                startProjectionAndServer(resultCode, resultData, port)
+                startProjectionAndServerAsync(resultCode, resultData, port)
             }
         }
         return START_NOT_STICKY
     }
 
-    private fun startProjectionAndServer(resultCode: Int, data: Intent, port: Int) {
-        val container = MeshDeskContainer.get(applicationContext)
-        val tailscaleOnly = container.isTailscaleOnlyEnabled()
-        val network = TailscaleInterfaceScanner.scan(applicationContext)
-        if (tailscaleOnly && !network.isTailscaleReady) {
-            container.serverHost.notifyNotice("Tailscale VPN is disconnected. Connect Tailscale before hosting.")
-            stopHostingAndSelf()
-            return
-        }
-
-        activePreset = container.currentQualityPreset()
-        container.onHostQualityChangeListener = { newPreset ->
-            if (newPreset != activePreset) {
-                activePreset = newPreset
-                captureHandler?.post { rebuildVirtualDisplay() }
+    private fun startProjectionAndServerAsync(resultCode: Int, data: Intent, requestedPort: Int) {
+        serviceScope.launch {
+            val container = MeshDeskContainer.get(applicationContext)
+            val (settings, network) = withContext(Dispatchers.IO) {
+                val refreshed = container.refreshSettingsSnapshot()
+                val scan = TailscaleInterfaceScanner.scan(applicationContext)
+                refreshed to scan
             }
-        }
+            if (isStopping.get()) return@launch
 
-        val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        val projection = mpm.getMediaProjection(resultCode, data) ?: run {
-            stopHostingAndSelf()
-            return
-        }
-        mediaProjection = projection
+            val effectivePort = settings.listenPort.takeIf { it in 1024..65535 } ?: requestedPort
+            if (!network.isTailscaleReady || network.tailscaleIp == null) {
+                container.serverHost.notifyNotice("Tailscale VPN is disconnected. Connect Tailscale before hosting.")
+                stopHostingAndSelf()
+                return@launch
+            }
 
-        val thread = HandlerThread("MeshDeskCapture").apply { start() }
-        captureThread = thread
-        val handler = Handler(thread.looper)
-        captureHandler = handler
-
-        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
-        wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MeshDesk:HostStreamLock")?.apply {
-            setReferenceCounted(false)
-            acquire(6 * 60 * 60 * 1000L)
-        }
-
-        val (w, h, dpi) = queryDisplayMetrics()
-        baseWidth = w
-        baseHeight = h
-        densityDpi = dpi
-        container.updateHostScreenDimensions(w, h)
-
-        projection.registerCallback(projectionCallback, handler)
-        displayManager?.registerDisplayListener(displayListener, handler)
-        container.serverHost.onPeerAuthorizedListener = {
-            handler.post {
-                val cfg = cachedCodecConfigNal
-                if (cfg != null && h264EncodedWidth > 0 && h264EncodedHeight > 0) {
-                    container.serverHost.sendH264NalAsync(
-                        width = h264EncodedWidth,
-                        height = h264EncodedHeight,
-                        flags = MediaCodec.BUFFER_FLAG_CODEC_CONFIG,
-                        presentationTimeUs = System.nanoTime() / 1000L,
-                        nalBytes = cfg,
-                        isEssential = true,
-                    )
-                }
-                runCatching {
-                    h264Encoder?.setParameters(
-                        Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) }
-                    )
+            activePreset = settings.defaultQuality
+            container.onHostQualityChangeListener = { newPreset ->
+                if (newPreset != activePreset) {
+                    activePreset = newPreset
+                    captureHandler?.post { rebuildVirtualDisplay() }
                 }
             }
+
+            val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            val projection = runCatching { mpm.getMediaProjection(resultCode, data) }.getOrNull() ?: run {
+                stopHostingAndSelf()
+                return@launch
+            }
+            mediaProjection = projection
+
+            val thread = HandlerThread("MeshDeskCapture").apply { start() }
+            captureThread = thread
+            val handler = Handler(thread.looper)
+            captureHandler = handler
+
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MeshDesk:HostStreamLock")?.apply {
+                setReferenceCounted(false)
+                acquire(6 * 60 * 60 * 1000L)
+            }
+
+            val (w, h, dpi) = queryDisplayMetrics()
+            baseWidth = w
+            baseHeight = h
+            densityDpi = dpi
+            container.updateHostScreenDimensions(w, h)
+
+            projection.registerCallback(projectionCallback, handler)
+            displayManager?.registerDisplayListener(displayListener, handler)
+            container.serverHost.onIdrSyncRequested = {
+                handler.post {
+                    runCatching {
+                        h264Encoder?.setParameters(
+                            Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) }
+                        )
+                    }
+                }
+            }
+            container.serverHost.onPeerAuthorizedListener = {
+                handler.post {
+                    val cfg = cachedCodecConfigNal
+                    if (cfg != null && h264EncodedWidth > 0 && h264EncodedHeight > 0) {
+                        container.serverHost.sendH264NalAsync(
+                            width = h264EncodedWidth,
+                            height = h264EncodedHeight,
+                            flags = MediaCodec.BUFFER_FLAG_CODEC_CONFIG,
+                            presentationTimeUs = System.nanoTime() / 1000L,
+                            nalBytes = cfg,
+                            isEssential = true,
+                        )
+                    }
+                    runCatching {
+                        h264Encoder?.setParameters(
+                            Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) }
+                        )
+                    }
+                }
+            }
+            rebuildVirtualDisplay()
+
+            activeBoundIp = network.tailscaleIp
+            activeBoundPort = effectivePort
+            container.serverHost.start(port = effectivePort, bindIp = network.tailscaleIp, tailscaleOnly = true)
+            _isHosting.value = true
+
+            startServiceObservers(container)
         }
-        rebuildVirtualDisplay()
+    }
 
-        val bindIp = if (tailscaleOnly) network.tailscaleIp else null
-        container.serverHost.start(port = port, bindIp = bindIp, tailscaleOnly = tailscaleOnly)
-        _isHosting.value = true
-
+    private fun startServiceObservers(container: MeshDeskContainer) {
         statusObserverJob?.cancel()
         statusObserverJob = serviceScope.launch {
             container.serverHost.hostStatus.collectLatest { status ->
-                val text = if (status.activePeerName != null) {
-                    getString(
+                val text = when {
+                    status.activePeerName != null -> getString(
                         R.string.host_notification_streaming,
                         status.activePeerName,
                         status.activePeerIp ?: ""
                     )
-                } else {
-                    getString(R.string.host_notification_waiting, status.port)
+                    !status.isListening -> getString(R.string.host_notification_paused_tailscale)
+                    else -> getString(R.string.host_notification_waiting, status.port)
                 }
                 val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                 nm.notify(NOTIFICATION_ID, buildNotification(text))
+            }
+        }
+
+        incomingObserverJob?.cancel()
+        incomingObserverJob = serviceScope.launch {
+            container.serverHost.pendingIncoming.collectLatest { req ->
+                if (req == null) {
+                    cancelIncomingRequestNotification()
+                } else {
+                    postIncomingRequestNotification(req)
+                }
+            }
+        }
+
+        networkRebindJob?.cancel()
+        networkRebindJob = serviceScope.launch {
+            combine(
+                TailscaleInterfaceScanner.observeNetworkChanges(applicationContext),
+                container.settingsStore.settingsFlow,
+            ) { snapshot, latestSettings ->
+                snapshot.tailscaleIp to latestSettings.listenPort
+            }.collectLatest { (tailscaleIp, listenPort) ->
+                if (isStopping.get()) return@collectLatest
+                if (tailscaleIp == null) {
+                    if (container.serverHost.hostStatus.value.isListening) {
+                        activeBoundIp = null
+                        container.serverHost.stop()
+                        container.serverHost.notifyNotice(
+                            "Tailscale VPN disconnected — host listener paused until mesh returns"
+                        )
+                    }
+                    return@collectLatest
+                }
+
+                val currentlyListening = container.serverHost.hostStatus.value.isListening
+                if (!currentlyListening || tailscaleIp != activeBoundIp || listenPort != activeBoundPort) {
+                    val wasConfigured = activeBoundIp != null
+                    activeBoundIp = tailscaleIp
+                    activeBoundPort = listenPort
+                    withContext(Dispatchers.IO) {
+                        container.serverHost.restartListener(
+                            port = listenPort,
+                            bindIp = tailscaleIp,
+                            tailscaleOnly = true,
+                        )
+                    }
+                    if (wasConfigured) {
+                        container.serverHost.notifyNotice(
+                            "Host endpoint rebound to $tailscaleIp:$listenPort"
+                        )
+                    }
+                }
             }
         }
     }
@@ -507,9 +606,14 @@ class RemoteHostService : Service() {
         if (!isStopping.compareAndSet(false, true)) return
         _isHosting.value = false
         statusObserverJob?.cancel()
+        incomingObserverJob?.cancel()
+        networkRebindJob?.cancel()
+        activeBoundIp = null
+        cancelIncomingRequestNotification()
         runCatching { displayManager?.unregisterDisplayListener(displayListener) }
         val container = MeshDeskContainer.get(applicationContext)
         container.serverHost.onPeerAuthorizedListener = null
+        container.serverHost.onIdrSyncRequested = null
         runCatching { container.serverHost.stop() }
         releaseCapturePipelines()
         runCatching {
@@ -539,17 +643,76 @@ class RemoteHostService : Service() {
     }
 
     private fun createNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                getString(R.string.host_notification_channel_name),
-                NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                description = getString(R.string.host_notification_channel_desc)
-            }
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            nm.createNotificationChannel(channel)
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val statusChannel = NotificationChannel(
+            CHANNEL_ID,
+            getString(R.string.host_notification_channel_name),
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            description = getString(R.string.host_notification_channel_desc)
         }
+        val incomingChannel = NotificationChannel(
+            INCOMING_CHANNEL_ID,
+            getString(R.string.incoming_notification_channel_name),
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+            description = getString(R.string.incoming_notification_channel_desc)
+            enableVibration(true)
+        }
+        nm.createNotificationChannel(statusChannel)
+        nm.createNotificationChannel(incomingChannel)
+    }
+
+    private fun postIncomingRequestNotification(req: PendingIncomingRequest) {
+        val openIntent = PendingIntent.getActivity(
+            this,
+            200,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val acceptIntent = PendingIntent.getService(
+            this,
+            201,
+            Intent(this, RemoteHostService::class.java).apply { action = ACTION_ACCEPT_INCOMING },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val declineIntent = PendingIntent.getService(
+            this,
+            202,
+            Intent(this, RemoteHostService::class.java).apply { action = ACTION_DECLINE_INCOMING },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notification = NotificationCompat.Builder(this, INCOMING_CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setContentTitle(getString(R.string.incoming_notification_title))
+            .setContentText(
+                getString(R.string.incoming_notification_body, req.clientName, req.clientIp)
+            )
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setAutoCancel(true)
+            .setContentIntent(openIntent)
+            .addAction(
+                android.R.drawable.ic_menu_send,
+                getString(R.string.action_accept_incoming),
+                acceptIntent
+            )
+            .addAction(
+                android.R.drawable.ic_menu_close_clear_cancel,
+                getString(R.string.action_decline_incoming),
+                declineIntent
+            )
+            .build()
+
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.notify(INCOMING_NOTIFICATION_ID, notification)
+    }
+
+    private fun cancelIncomingRequestNotification() {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.cancel(INCOMING_NOTIFICATION_ID)
     }
 
     private fun buildNotification(text: String): Notification {
@@ -582,12 +745,16 @@ class RemoteHostService : Service() {
     companion object {
         const val ACTION_START = "com.example.host.ACTION_START"
         const val ACTION_STOP = "com.example.host.ACTION_STOP"
+        const val ACTION_ACCEPT_INCOMING = "com.example.host.ACTION_ACCEPT_INCOMING"
+        const val ACTION_DECLINE_INCOMING = "com.example.host.ACTION_DECLINE_INCOMING"
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_RESULT_DATA = "result_data"
         const val EXTRA_PORT = "port"
 
         private const val CHANNEL_ID = "meshdesk_host_channel"
+        private const val INCOMING_CHANNEL_ID = "meshdesk_incoming_requests_channel"
         private const val NOTIFICATION_ID = 4201
+        private const val INCOMING_NOTIFICATION_ID = 4202
 
         private val _isHosting = MutableStateFlow(false)
         val isHosting: StateFlow<Boolean> = _isHosting.asStateFlow()

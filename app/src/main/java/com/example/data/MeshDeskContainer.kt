@@ -17,6 +17,7 @@ import com.example.network.StreamQualityPreset
 import com.example.network.TailscaleApiClient
 import com.example.network.HostAuthSnapshot
 import com.example.security.CryptoAuth
+import com.example.security.KeystoreDeviceIdentitySigner
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -41,7 +42,9 @@ class MeshDeskContainer private constructor(context: Context) {
             appContext,
             MeshDeskDatabase::class.java,
             "meshdesk.db"
-        ).build()
+        )
+            .addMigrations(MeshDeskDatabase.MIGRATION_1_2)
+            .build()
     }
 
     val settingsStore: SettingsPreferencesStore by lazy { SettingsPreferencesStore(appContext) }
@@ -49,6 +52,7 @@ class MeshDeskContainer private constructor(context: Context) {
     val tailscaleApiClient: TailscaleApiClient by lazy { TailscaleApiClient() }
     val gitHubGistClient: GitHubGistClient by lazy { GitHubGistClient() }
     val clientSession: P2PClientSession by lazy { P2PClientSession() }
+    val hostIdentitySigner = KeystoreDeviceIdentitySigner.getOrCreateOrFallback()
 
     val deskId: String = runCatching {
         CryptoAuth.generateDeterministicDeskId(appContext)
@@ -70,14 +74,6 @@ class MeshDeskContainer private constructor(context: Context) {
     @Volatile
     var onHostQualityChangeListener: ((StreamQualityPreset) -> Unit)? = null
 
-    init {
-        scope.launch {
-            settingsStore.settingsFlow.collect { latest ->
-                cachedSettingsRef.set(latest)
-            }
-        }
-    }
-
     val serverHost: P2PServerHost = P2PServerHost(
         authSnapshotProvider = {
             val s = cachedSettingsRef.get()
@@ -96,7 +92,7 @@ class MeshDeskContainer private constructor(context: Context) {
         onRemoteInput = { event -> dispatchRemoteInput(event) },
         onRemoteClipboard = { text -> applyIncomingClipboard(text) },
         onQualityRequested = { preset -> onHostQualityChangeListener?.invoke(preset) },
-        onSessionLogged = { peerName, peerIp, authMethod, outcome, durationSec ->
+        onSessionLogged = { peerName, peerIp, authMethod, outcome, durationSec, avgRttMs ->
             scope.launch {
                 peerRepository.logSession(
                     SessionLogEntity(
@@ -106,17 +102,52 @@ class MeshDeskContainer private constructor(context: Context) {
                         authMethod = authMethod,
                         startedAtMs = System.currentTimeMillis(),
                         durationSeconds = durationSec,
-                        avgRttMs = 0L,
+                        avgRttMs = avgRttMs,
                         outcome = outcome,
                     )
                 )
             }
-        }
+        },
+        identitySigner = hostIdentitySigner,
+        onPinRotationRequested = { reason ->
+            rotatePin()
+            serverHost.notifyNotice("Session PIN rotated ($reason)")
+        },
     )
+
+    init {
+        scope.launch {
+            settingsStore.settingsFlow.collect { latest ->
+                cachedSettingsRef.set(latest)
+            }
+        }
+        scope.launch {
+            clientSession.sessionFinishedLog.collect { event ->
+                peerRepository.logSession(
+                    SessionLogEntity(
+                        peerName = event.hostName,
+                        peerIp = event.targetHost,
+                        role = "CONTROLLER",
+                        authMethod = event.authMethod,
+                        startedAtMs = event.startedAtMs,
+                        durationSeconds = event.durationSeconds,
+                        avgRttMs = event.avgRttMs,
+                        outcome = event.outcome,
+                    )
+                )
+            }
+        }
+    }
 
     fun currentQualityPreset(): StreamQualityPreset = cachedSettingsRef.get().defaultQuality
 
-    fun isTailscaleOnlyEnabled(): Boolean = cachedSettingsRef.get().tailscaleOnlyMode
+    fun isTailscaleOnlyEnabled(): Boolean = true
+
+    fun isKeepAwakeEnabled(): Boolean = cachedSettingsRef.get().keepAwakeWhileHosting
+
+    fun defaultAllowClipboard(): Boolean = cachedSettingsRef.get().allowClipboardDefault
+
+    fun currentListenPort(): Int = cachedSettingsRef.get().listenPort
 
     fun rotatePin(): String {
         val next = CryptoAuth.generateSessionPin()

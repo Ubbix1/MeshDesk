@@ -20,6 +20,7 @@ private val Context.meshDeskDataStore: DataStore<Preferences> by preferencesData
 data class MeshDeskSettings(
     val listenPort: Int = WireProtocol.DEFAULT_PORT,
     val tailscaleOnlyMode: Boolean = true,
+    val keepAwakeWhileHosting: Boolean = false,
     val unattendedEnabled: Boolean = false,
     val unattendedSaltHex: String = "",
     val unattendedVerifierHex: String = "",
@@ -36,7 +37,7 @@ class SettingsPreferencesStore(private val context: Context) {
 
     private object Keys {
         val LISTEN_PORT = intPreferencesKey("listen_port")
-        val TAILSCALE_ONLY_MODE = booleanPreferencesKey("tailscale_only_mode")
+        val KEEP_AWAKE_WHILE_HOSTING = booleanPreferencesKey("keep_awake_while_hosting")
         val UNATTENDED_ENABLED = booleanPreferencesKey("unattended_enabled")
         val UNATTENDED_SALT = stringPreferencesKey("unattended_salt")
         val UNATTENDED_VERIFIER = stringPreferencesKey("unattended_verifier")
@@ -50,9 +51,18 @@ class SettingsPreferencesStore(private val context: Context) {
     }
 
     val settingsFlow: Flow<MeshDeskSettings> = context.meshDeskDataStore.data.map { prefs ->
+        val decryptedTailscale = KeystoreSecretCipher.decryptOrFail(
+            prefs[Keys.TAILSCALE_TOKEN_ENC].orEmpty()
+        ).getOrDefault("")
+        val decryptedGithub = KeystoreSecretCipher.decryptOrFail(
+            prefs[Keys.GITHUB_PAT_ENC].orEmpty()
+        ).getOrDefault("")
+
         MeshDeskSettings(
-            listenPort = prefs[Keys.LISTEN_PORT] ?: WireProtocol.DEFAULT_PORT,
-            tailscaleOnlyMode = prefs[Keys.TAILSCALE_ONLY_MODE] ?: true,
+            listenPort = (prefs[Keys.LISTEN_PORT] ?: WireProtocol.DEFAULT_PORT).coerceIn(1024, 65535),
+            // Confirmed architecture baseline: strict Tailscale-only (100.64.0.0/10), no LAN fallback
+            tailscaleOnlyMode = true,
+            keepAwakeWhileHosting = prefs[Keys.KEEP_AWAKE_WHILE_HOSTING] ?: false,
             unattendedEnabled = prefs[Keys.UNATTENDED_ENABLED] ?: false,
             unattendedSaltHex = prefs[Keys.UNATTENDED_SALT].orEmpty(),
             unattendedVerifierHex = prefs[Keys.UNATTENDED_VERIFIER].orEmpty(),
@@ -61,9 +71,9 @@ class SettingsPreferencesStore(private val context: Context) {
             defaultQuality = StreamQualityPreset.fromName(
                 prefs[Keys.DEFAULT_QUALITY] ?: StreamQualityPreset.BALANCED.name
             ),
-            tailscaleApiToken = KeystoreSecretCipher.decrypt(prefs[Keys.TAILSCALE_TOKEN_ENC].orEmpty()),
+            tailscaleApiToken = decryptedTailscale,
             tailscaleTailnet = prefs[Keys.TAILSCALE_TAILNET]?.ifBlank { "-" } ?: "-",
-            githubPatToken = KeystoreSecretCipher.decrypt(prefs[Keys.GITHUB_PAT_ENC].orEmpty()),
+            githubPatToken = decryptedGithub,
             githubGistId = prefs[Keys.GITHUB_GIST_ID].orEmpty(),
         )
     }
@@ -74,13 +84,18 @@ class SettingsPreferencesStore(private val context: Context) {
         }
     }
 
-    suspend fun updateTailscaleOnlyMode(enabled: Boolean) {
+    suspend fun updateKeepAwakeWhileHosting(enabled: Boolean) {
         context.meshDeskDataStore.edit { prefs ->
-            prefs[Keys.TAILSCALE_ONLY_MODE] = enabled
+            prefs[Keys.KEEP_AWAKE_WHILE_HOSTING] = enabled
         }
     }
 
     suspend fun setUnattendedAccess(enabled: Boolean, newPassword: String?) {
+        if (!newPassword.isNullOrBlank()) {
+            require(CryptoAuth.isValidUnattendedPassword(newPassword)) {
+                "Unattended password must be at least ${CryptoAuth.MIN_UNATTENDED_PASSWORD_LENGTH} characters."
+            }
+        }
         context.meshDeskDataStore.edit { prefs ->
             prefs[Keys.UNATTENDED_ENABLED] = enabled
             if (!newPassword.isNullOrBlank()) {
@@ -105,18 +120,26 @@ class SettingsPreferencesStore(private val context: Context) {
         }
     }
 
-    suspend fun updateTailscaleCredentials(apiToken: String, tailnet: String) {
+    suspend fun updateTailscaleCredentials(apiToken: String, tailnet: String): Result<Unit> {
+        val cleanToken = apiToken.trim()
+        val encrypted = KeystoreSecretCipher.encryptOrFail(cleanToken)
+            .getOrElse { return Result.failure(it) }
         context.meshDeskDataStore.edit { prefs ->
-            prefs[Keys.TAILSCALE_TOKEN_ENC] = KeystoreSecretCipher.encrypt(apiToken.trim())
+            prefs[Keys.TAILSCALE_TOKEN_ENC] = encrypted
             prefs[Keys.TAILSCALE_TAILNET] = tailnet.trim().ifBlank { "-" }
         }
+        return Result.success(Unit)
     }
 
-    suspend fun updateGitHubSyncCredentials(patToken: String, gistId: String) {
+    suspend fun updateGitHubSyncCredentials(patToken: String, gistId: String): Result<Unit> {
+        val cleanPat = patToken.trim()
+        val encrypted = KeystoreSecretCipher.encryptOrFail(cleanPat)
+            .getOrElse { return Result.failure(it) }
         context.meshDeskDataStore.edit { prefs ->
-            prefs[Keys.GITHUB_PAT_ENC] = KeystoreSecretCipher.encrypt(patToken.trim())
+            prefs[Keys.GITHUB_PAT_ENC] = encrypted
             prefs[Keys.GITHUB_GIST_ID] = gistId.trim()
         }
+        return Result.success(Unit)
     }
 
     suspend fun updateSavedGistId(gistId: String) {

@@ -8,15 +8,16 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
-import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.net.toUri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -68,6 +69,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -149,6 +151,7 @@ fun MeshDeskAppRoot() {
     val sessionLogs by viewModel.sessionLogs.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val tailnetState by viewModel.tailnetState.collectAsStateWithLifecycle()
+    val diagnosticState by viewModel.diagnosticState.collectAsStateWithLifecycle()
     val isSyncingGist by viewModel.isSyncingGist.collectAsStateWithLifecycle()
     val clientState by viewModel.clientConnectionState.collectAsStateWithLifecycle()
     val remoteFrame by viewModel.remoteFrame.collectAsStateWithLifecycle()
@@ -158,6 +161,19 @@ fun MeshDeskAppRoot() {
     var currentTab by rememberSaveable { mutableStateOf(DeskTab.DESK) }
     var showAccessibilityDisclosure by remember { mutableStateOf(false) }
     var showTailscaleRequiredDialog by remember { mutableStateOf(false) }
+
+    DisposableEffect(isHosting, settings.keepAwakeWhileHosting) {
+        val window = (context as? Activity)?.window
+        val keepOn = isHosting && settings.keepAwakeWhileHosting
+        if (keepOn) {
+            window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        onDispose {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
 
     LaunchedEffect(Unit) {
         viewModel.uiMessages.collect { message ->
@@ -207,19 +223,17 @@ fun MeshDeskAppRoot() {
     }
 
     fun startHostingFlow() {
-        if (settings.tailscaleOnlyMode && !networkSnapshot.isTailscaleReady) {
+        if (!networkSnapshot.isTailscaleReady) {
             showTailscaleRequiredDialog = true
             return
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val granted = ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.POST_NOTIFICATIONS
-            ) == PackageManager.PERMISSION_GRANTED
-            if (!granted) {
-                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                return
-            }
+        val granted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.POST_NOTIFICATIONS
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!granted) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            return
         }
         launchMediaProjectionPrompt()
     }
@@ -519,8 +533,8 @@ fun MeshDeskAppRoot() {
                                 accessibilityReady = accessibilityReady,
                                 savedPeers = savedPeers,
                                 tailnetState = tailnetState,
+                                diagnosticState = diagnosticState,
                                 listenPort = settings.listenPort,
-                                tailscaleOnlyMode = settings.tailscaleOnlyMode,
                                 onCopyText = { label, value -> viewModel.copyToClipboard(label, value) },
                                 onShareInvite = { inviteText -> shareInviteText(context, inviteText) },
                                 onUpdateListenPort = { newPort -> viewModel.saveListenPort(newPort) },
@@ -533,11 +547,18 @@ fun MeshDeskAppRoot() {
                                     viewModel.notifyMessage("Screen hosting stopped")
                                 },
                                 onDisconnectHostClient = { viewModel.disconnectActiveHostClient() },
+                                onUpdateHostPermissions = { touch, clip ->
+                                    viewModel.updateHostPermissions(touch, clip)
+                                },
                                 onRequestAccessibility = { showAccessibilityDisclosure = true },
                                 onConnectPeer = { addr, port -> viewModel.connectToPeer(addr, port) },
+                                onDiagnosePeer = { addr, port -> viewModel.diagnoseConnection(addr, port) },
+                                onDismissDiagnostic = { viewModel.dismissDiagnostic() },
                                 onSavePeer = { alias, dId, ip, port, os ->
                                     viewModel.saveManualPeer(alias, dId, ip, port, os)
                                 },
+                                onRenamePeer = { id, alias -> viewModel.renameSavedPeer(id, alias) },
+                                onResetPeerFingerprint = { id -> viewModel.resetPeerTrustedFingerprint(id) },
                                 onToggleFavorite = { viewModel.toggleFavoritePeer(it) },
                                 onDeletePeer = { viewModel.deletePeer(it) },
                                 onNavigateToTailnet = { currentTab = DeskTab.TAILNET },
@@ -563,9 +584,9 @@ fun MeshDeskAppRoot() {
                             DeskTab.SECURITY -> SecuritySettingsScreen(
                                 settings = settings,
                                 isSyncingGist = isSyncingGist,
-                                onSaveTailscaleOnlyMode = { viewModel.saveTailscaleOnlyMode(it) },
                                 onSaveUnattended = { enabled, pw -> viewModel.saveUnattendedSettings(enabled, pw) },
                                 onSaveDefaultPermissions = { t, c -> viewModel.saveDefaultPermissions(t, c) },
+                                onSaveKeepAwake = { viewModel.saveKeepAwakeWhileHosting(it) },
                                 onSaveListenPort = { viewModel.saveListenPort(it) },
                                 onSaveDefaultQuality = { viewModel.saveDefaultQuality(it) },
                                 onExportGist = { pat, gId -> viewModel.exportPeersToGist(pat, gId) },
@@ -587,7 +608,7 @@ private fun openTailscaleApp(context: Context) {
     } else {
         val playIntent = Intent(
             Intent.ACTION_VIEW,
-            Uri.parse("https://play.google.com/store/apps/details?id=com.tailscale.ipn")
+            "https://play.google.com/store/apps/details?id=com.tailscale.ipn".toUri()
         ).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }

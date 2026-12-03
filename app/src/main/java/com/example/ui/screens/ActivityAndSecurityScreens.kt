@@ -49,6 +49,7 @@ import androidx.compose.ui.unit.dp
 import com.example.data.MeshDeskSettings
 import com.example.data.SessionLogEntity
 import com.example.network.StreamQualityPreset
+import com.example.security.CryptoAuth
 import com.example.ui.components.StatusPillBadge
 import com.example.ui.components.WorkstationCard
 import com.example.ui.theme.MeshDeskThemeTokens
@@ -193,9 +194,9 @@ fun ActivityLogsScreen(
 fun SecuritySettingsScreen(
     settings: MeshDeskSettings,
     isSyncingGist: Boolean,
-    onSaveTailscaleOnlyMode: (Boolean) -> Unit,
     onSaveUnattended: (enabled: Boolean, newPassword: String?) -> Unit,
     onSaveDefaultPermissions: (allowTouch: Boolean, allowClipboard: Boolean) -> Unit,
+    onSaveKeepAwake: (Boolean) -> Unit,
     onSaveListenPort: (Int) -> Unit,
     onSaveDefaultQuality: (StreamQualityPreset) -> Unit,
     onExportGist: (pat: String, gistId: String) -> Unit,
@@ -238,7 +239,7 @@ fun SecuritySettingsScreen(
                         Column {
                             Text("Unattended Access", style = MaterialTheme.typography.titleMedium)
                             Text(
-                                text = if (settings.unattendedVerifierHex.isNotBlank()) "Password configured" else "No password set",
+                                text = if (settings.unattendedVerifierHex.isNotBlank()) "PBKDF2 password configured" else "No password set",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -248,7 +249,7 @@ fun SecuritySettingsScreen(
                         checked = settings.unattendedEnabled,
                         onCheckedChange = { enabled ->
                             onSaveUnattended(enabled, unattendedPasswordInput.takeIf { it.isNotBlank() })
-                            if (enabled && unattendedPasswordInput.isNotBlank()) {
+                            if (enabled && CryptoAuth.isValidUnattendedPassword(unattendedPasswordInput)) {
                                 unattendedPasswordInput = ""
                             }
                         },
@@ -256,10 +257,22 @@ fun SecuritySettingsScreen(
                     )
                 }
                 Spacer(Modifier.height(10.dp))
+                val passwordTooShort = unattendedPasswordInput.isNotEmpty() &&
+                    !CryptoAuth.isValidUnattendedPassword(unattendedPasswordInput)
                 OutlinedTextField(
                     value = unattendedPasswordInput,
                     onValueChange = { unattendedPasswordInput = it },
-                    label = { Text("Set / Update Unattended Password") },
+                    label = { Text("Set / Update Unattended Password (10+ chars)") },
+                    isError = passwordTooShort,
+                    supportingText = {
+                        Text(
+                            if (passwordTooShort) {
+                                "Must be at least ${CryptoAuth.MIN_UNATTENDED_PASSWORD_LENGTH} characters (${unattendedPasswordInput.length}/${CryptoAuth.MIN_UNATTENDED_PASSWORD_LENGTH})."
+                            } else {
+                                "Minimum ${CryptoAuth.MIN_UNATTENDED_PASSWORD_LENGTH} characters • Protected with PBKDF2-HMAC-SHA256."
+                            }
+                        )
+                    },
                     visualTransformation = PasswordVisualTransformation(),
                     singleLine = true,
                     modifier = Modifier
@@ -272,7 +285,7 @@ fun SecuritySettingsScreen(
                         onSaveUnattended(true, unattendedPasswordInput)
                         unattendedPasswordInput = ""
                     },
-                    enabled = unattendedPasswordInput.length >= 4,
+                    enabled = CryptoAuth.isValidUnattendedPassword(unattendedPasswordInput),
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(48.dp)
@@ -324,23 +337,45 @@ fun SecuritySettingsScreen(
                     Text("Tailscale Mesh Firewall & Port", style = MaterialTheme.typography.titleMedium)
                 }
                 Spacer(Modifier.height(10.dp))
+                val ext = MeshDeskThemeTokens.extended
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("Tailscale-Only Access", style = MaterialTheme.typography.bodyMedium)
+                        Text("Strict Tailscale-Only Access", style = MaterialTheme.typography.bodyMedium)
                         Text(
-                            text = "Bind exclusively to 100.x.y.z and reject non-Tailscale IPs",
+                            text = "Locked to 100.64.0.0/10 mesh interface; non-Tailscale IPs rejected",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    StatusPillBadge(
+                        label = "Enforced",
+                        dotColor = ext.emerald,
+                        containerColor = ext.emeraldContainer,
+                        contentColor = ext.onEmeraldContainer,
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Keep Screen Awake While Hosting", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            text = "Prevent display sleep while MeshDesk is open and sharing screen",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                     Switch(
-                        checked = settings.tailscaleOnlyMode,
-                        onCheckedChange = onSaveTailscaleOnlyMode,
-                        modifier = Modifier.testTag("tailscale_only_switch"),
+                        checked = settings.keepAwakeWhileHosting,
+                        onCheckedChange = onSaveKeepAwake,
+                        modifier = Modifier.testTag("keep_awake_switch"),
                     )
                 }
                 Spacer(Modifier.height(10.dp))

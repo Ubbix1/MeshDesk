@@ -47,6 +47,7 @@ import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.Mouse
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.PowerSettingsNew
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.ZoomIn
@@ -673,8 +674,8 @@ fun RemoteViewportScreen(
             }
         }
 
-        // Trackpad Scroll Strip on right edge when Trackpad mode is active
-        if (inputMode == RemoteInputMode.TRACKPAD && allowTouch) {
+        // Trackpad Scroll Strip on right edge when Trackpad mode is active (hidden while Pie Menu is open)
+        if (inputMode == RemoteInputMode.TRACKPAD && allowTouch && !pieMenuExpanded) {
             Surface(
                 modifier = Modifier
                     .align(Alignment.CenterEnd)
@@ -849,6 +850,14 @@ fun RemoteViewportScreen(
                                     modifier = Modifier.minimumInteractiveComponentSize(),
                                 ) {
                                     Icon(Icons.Rounded.Notifications, contentDescription = "Remote Notifications")
+                                }
+                                IconButton(
+                                    onClick = { onSendInput(RemoteInputEvent(RemoteInputAction.GLOBAL_QUICK_SETTINGS)) },
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("remote_quick_settings_button"),
+                                ) {
+                                    Icon(Icons.Rounded.Settings, contentDescription = "Remote Quick Settings")
                                 }
                                 IconButton(
                                     onClick = {

@@ -30,13 +30,18 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.AccessibilityNew
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Cast
+import androidx.compose.material.icons.rounded.CastConnected
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Hub
+import androidx.compose.material.icons.rounded.KeyOff
 import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.NetworkCheck
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.ScreenShare
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarOutline
@@ -47,9 +52,11 @@ import androidx.compose.material.icons.rounded.VpnLock
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -85,6 +92,7 @@ import com.example.data.SavedPeerEntity
 import com.example.network.HostConnectionStatus
 import com.example.network.LocalNetworkSnapshot
 import com.example.network.TailnetPeer
+import com.example.ui.DiagnosticUiState
 import com.example.ui.TailnetDiscoveryState
 import com.example.ui.components.AddPeerDialog
 import com.example.ui.components.StatusPillBadge
@@ -105,8 +113,8 @@ fun DeskHomeScreen(
     accessibilityReady: Boolean,
     savedPeers: List<SavedPeerEntity>,
     tailnetState: TailnetDiscoveryState,
+    diagnosticState: DiagnosticUiState,
     listenPort: Int,
-    tailscaleOnlyMode: Boolean,
     onCopyText: (label: String, value: String) -> Unit,
     onShareInvite: (inviteText: String) -> Unit,
     onUpdateListenPort: (Int) -> Unit,
@@ -116,9 +124,14 @@ fun DeskHomeScreen(
     onStartHosting: () -> Unit,
     onStopHosting: () -> Unit,
     onDisconnectHostClient: () -> Unit,
+    onUpdateHostPermissions: (allowTouch: Boolean, allowClipboard: Boolean) -> Unit,
     onRequestAccessibility: () -> Unit,
     onConnectPeer: (addressOrId: String, port: Int) -> Unit,
+    onDiagnosePeer: (addressOrId: String, port: Int) -> Unit,
+    onDismissDiagnostic: () -> Unit,
     onSavePeer: (alias: String, deskId: String, ip: String, port: Int, osType: String) -> Unit,
+    onRenamePeer: (id: Long, newAlias: String) -> Unit,
+    onResetPeerFingerprint: (id: Long) -> Unit,
     onToggleFavorite: (SavedPeerEntity) -> Unit,
     onDeletePeer: (Long) -> Unit,
     onNavigateToTailnet: () -> Unit,
@@ -128,6 +141,7 @@ fun DeskHomeScreen(
     var showPin by rememberSaveable { mutableStateOf(true) }
     var showAddPeerDialog by remember { mutableStateOf(false) }
     var showEditPortDialog by remember { mutableStateOf(false) }
+    var peerToRename by remember { mutableStateOf<SavedPeerEntity?>(null) }
     var selectedSessionTab by rememberSaveable { mutableIntStateOf(0) } // 0=Recent, 1=Favorites, 2=Discovered
 
     val recentPeers = savedPeers
@@ -194,6 +208,49 @@ fun DeskHomeScreen(
         )
     }
 
+    peerToRename?.let { target ->
+        var aliasDraft by remember(target.id) { mutableStateOf(target.alias) }
+        AlertDialog(
+            onDismissRequest = { peerToRename = null },
+            title = { Text("Rename Peer") },
+            text = {
+                OutlinedTextField(
+                    value = aliasDraft,
+                    onValueChange = { aliasDraft = it },
+                    label = { Text("Device Nickname") },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("rename_peer_input"),
+                )
+            },
+            confirmButton = {
+                Button(
+                    enabled = aliasDraft.isNotBlank(),
+                    onClick = {
+                        onRenamePeer(target.id, aliasDraft)
+                        peerToRename = null
+                    },
+                    modifier = Modifier.testTag("rename_peer_confirm"),
+                ) {
+                    Text("Save")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { peerToRename = null }) {
+                    Text("Cancel")
+                }
+            },
+        )
+    }
+
+    if (diagnosticState !is DiagnosticUiState.Idle) {
+        DiagnosticReportDialog(
+            state = diagnosticState,
+            onDismiss = onDismissDiagnostic,
+        )
+    }
+
     val columns = if (isExpandedWidth) 3 else 2
 
     LazyVerticalGrid(
@@ -217,7 +274,6 @@ fun DeskHomeScreen(
                 hostStatus = hostStatus,
                 accessibilityReady = accessibilityReady,
                 listenPort = listenPort,
-                tailscaleOnlyMode = tailscaleOnlyMode,
                 onCopyText = onCopyText,
                 onShareInvite = onShareInvite,
                 onEditPort = { showEditPortDialog = true },
@@ -227,11 +283,12 @@ fun DeskHomeScreen(
                 onStartHosting = onStartHosting,
                 onStopHosting = onStopHosting,
                 onDisconnectHostClient = onDisconnectHostClient,
+                onUpdateHostPermissions = onUpdateHostPermissions,
                 onRequestAccessibility = onRequestAccessibility,
             )
         }
 
-        // 2. AnyDesk "Remote Address" Prominent Connect Row with Port & Red Action Square
+        // 2. AnyDesk "Remote Address" Prominent Connect Row with Port, Diagnose & Red Action Square
         item(span = { GridItemSpan(columns) }) {
             val resolvedPort = remotePortInput.toIntOrNull()?.coerceIn(1024, 65535) ?: listenPort
             AnyDeskRemoteAddressBar(
@@ -239,14 +296,9 @@ fun DeskHomeScreen(
                 onAddressChange = { remoteAddressInput = it },
                 portInput = remotePortInput,
                 onPortChange = { remotePortInput = it.filter { ch -> ch.isDigit() }.take(5) },
-                isHosting = isHosting,
-                tailscaleOnlyMode = tailscaleOnlyMode,
                 resolvedPort = resolvedPort,
                 onConnect = { onConnectPeer(remoteAddressInput, resolvedPort) },
-                onLoopbackTest = {
-                    remoteAddressInput = "127.0.0.1"
-                    onConnectPeer("127.0.0.1", resolvedPort)
-                },
+                onDiagnose = { onDiagnosePeer(remoteAddressInput, resolvedPort) },
             )
         }
 
@@ -321,6 +373,9 @@ fun DeskHomeScreen(
                         AnyDeskPeerTile(
                             peer = peer,
                             onConnect = { onConnectPeer(peer.tailscaleIp, peer.port) },
+                            onDiagnose = { onDiagnosePeer(peer.tailscaleIp, peer.port) },
+                            onRename = { peerToRename = peer },
+                            onResetTrustedKey = { onResetPeerFingerprint(peer.id) },
                             onToggleFavorite = { onToggleFavorite(peer) },
                             onDelete = { onDeletePeer(peer.id) },
                         )
@@ -343,6 +398,9 @@ fun DeskHomeScreen(
                         AnyDeskPeerTile(
                             peer = peer,
                             onConnect = { onConnectPeer(peer.tailscaleIp, peer.port) },
+                            onDiagnose = { onDiagnosePeer(peer.tailscaleIp, peer.port) },
+                            onRename = { peerToRename = peer },
+                            onResetTrustedKey = { onResetPeerFingerprint(peer.id) },
                             onToggleFavorite = { onToggleFavorite(peer) },
                             onDelete = { onDeletePeer(peer.id) },
                         )
@@ -399,7 +457,6 @@ private fun AnyDeskYourAddressCard(
     hostStatus: HostConnectionStatus,
     accessibilityReady: Boolean,
     listenPort: Int,
-    tailscaleOnlyMode: Boolean,
     onCopyText: (String, String) -> Unit,
     onShareInvite: (String) -> Unit,
     onEditPort: () -> Unit,
@@ -409,6 +466,7 @@ private fun AnyDeskYourAddressCard(
     onStartHosting: () -> Unit,
     onStopHosting: () -> Unit,
     onDisconnectHostClient: () -> Unit,
+    onUpdateHostPermissions: (Boolean, Boolean) -> Unit,
     onRequestAccessibility: () -> Unit,
 ) {
     val ext = MeshDeskThemeTokens.extended
@@ -458,7 +516,7 @@ private fun AnyDeskYourAddressCard(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.ScreenShare,
+                            imageVector = Icons.Rounded.CastConnected,
                             contentDescription = null,
                             tint = Color.White,
                             modifier = Modifier.size(18.dp),
@@ -618,13 +676,12 @@ private fun AnyDeskYourAddressCard(
                     }
                     Surface(
                         shape = RoundedCornerShape(999.dp),
-                        color = if (tailscaleOnlyMode) ext.emeraldContainer.copy(alpha = 0.55f)
-                        else ext.amberContainer.copy(alpha = 0.55f),
+                        color = ext.emeraldContainer.copy(alpha = 0.55f),
                     ) {
                         Text(
-                            text = if (tailscaleOnlyMode) "Tailscale-Only Firewall" else "LAN + Tailscale",
+                            text = "Strict Tailscale-Only",
                             style = MaterialTheme.typography.labelSmall,
-                            color = if (tailscaleOnlyMode) ext.onEmeraldContainer else ext.onAmberContainer,
+                            color = ext.onEmeraldContainer,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                         )
                     }
@@ -802,32 +859,85 @@ private fun AnyDeskYourAddressCard(
                         color = MaterialTheme.colorScheme.background.copy(alpha = 0.75f),
                         border = BorderStroke(1.dp, ext.hairlineBorder),
                     ) {
-                        Row(
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = 10.dp, vertical = 7.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            val label = if (hostStatus.activePeerName != null) {
-                                "Streaming to ${hostStatus.activePeerName} (${hostStatus.activePeerIp})"
-                            } else {
-                                "Waiting on ${networkSnapshot.primaryReachableIp}:${hostStatus.port}"
-                            }
-                            Text(
-                                text = label,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (hostStatus.activePeerName != null) ext.emerald else ext.cyan,
-                                modifier = Modifier.weight(1f),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            if (hostStatus.activePeerName != null) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                val label = when {
+                                    hostStatus.activePeerName != null ->
+                                        "Streaming to ${hostStatus.activePeerName} (${hostStatus.activePeerIp})"
+                                    !hostStatus.isListening ->
+                                        "Listener paused — waiting for Tailscale 100.x IP"
+                                    else ->
+                                        "Waiting on ${networkSnapshot.tailscaleIp ?: hostStatus.boundIp}:${hostStatus.port}"
+                                }
                                 Text(
-                                    text = "${hostStatus.fpsSent} FPS • ${hostStatus.kbpsSent} kbps",
+                                    text = label,
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    color = when {
+                                        hostStatus.activePeerName != null -> ext.emerald
+                                        !hostStatus.isListening -> ext.amber
+                                        else -> ext.cyan
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
+                                if (hostStatus.activePeerName != null) {
+                                    val rttText = if (hostStatus.avgRttMs > 0L) " • ${hostStatus.avgRttMs}ms" else ""
+                                    Text(
+                                        text = "${hostStatus.fpsSent} FPS • ${hostStatus.kbpsSent} kbps$rttText",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                            if (hostStatus.activePeerName != null) {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    FilterChip(
+                                        selected = hostStatus.allowTouch,
+                                        enabled = accessibilityReady,
+                                        onClick = {
+                                            onUpdateHostPermissions(
+                                                !hostStatus.allowTouch,
+                                                hostStatus.allowClipboard,
+                                            )
+                                        },
+                                        label = {
+                                            Text(
+                                                if (hostStatus.allowTouch) "Touch: Allowed" else "Touch: Revoked",
+                                                style = MaterialTheme.typography.labelSmall,
+                                            )
+                                        },
+                                        modifier = Modifier.testTag("live_toggle_touch_chip"),
+                                    )
+                                    FilterChip(
+                                        selected = hostStatus.allowClipboard,
+                                        onClick = {
+                                            onUpdateHostPermissions(
+                                                hostStatus.allowTouch,
+                                                !hostStatus.allowClipboard,
+                                            )
+                                        },
+                                        label = {
+                                            Text(
+                                                if (hostStatus.allowClipboard) "Clipboard: On" else "Clipboard: Off",
+                                                style = MaterialTheme.typography.labelSmall,
+                                            )
+                                        },
+                                        modifier = Modifier.testTag("live_toggle_clipboard_chip"),
+                                    )
+                                }
                             }
                         }
                     }
@@ -843,11 +953,9 @@ private fun AnyDeskRemoteAddressBar(
     onAddressChange: (String) -> Unit,
     portInput: String,
     onPortChange: (String) -> Unit,
-    isHosting: Boolean,
-    tailscaleOnlyMode: Boolean,
     resolvedPort: Int,
     onConnect: () -> Unit,
-    onLoopbackTest: () -> Unit,
+    onDiagnose: () -> Unit,
 ) {
     Surface(
         shape = RoundedCornerShape(14.dp),
@@ -868,20 +976,22 @@ private fun AnyDeskRemoteAddressBar(
                     style = MaterialTheme.typography.labelLarge,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                if (isHosting && !tailscaleOnlyMode) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
                     Text(
-                        text = "Self-Test 127.0.0.1",
+                        text = "Diagnose",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.secondary,
                         modifier = Modifier
                             .clip(RoundedCornerShape(6.dp))
-                            .clickable(onClick = onLoopbackTest)
+                            .clickable(enabled = addressInput.isNotBlank(), onClick = onDiagnose)
                             .padding(horizontal = 6.dp, vertical = 2.dp)
-                            .testTag("loopback_test_button"),
+                            .testTag("diagnose_peer_button"),
                     )
-                } else {
                     Text(
-                        text = if (tailscaleOnlyMode) "Tailscale VPN Only" else "Any Network",
+                        text = "Tailscale VPN Only",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.secondary,
                     )
@@ -963,6 +1073,9 @@ private fun osBannerGradient(osType: String): Pair<Color, Color> = when (osType.
 private fun AnyDeskPeerTile(
     peer: SavedPeerEntity,
     onConnect: () -> Unit,
+    onDiagnose: () -> Unit,
+    onRename: () -> Unit,
+    onResetTrustedKey: () -> Unit,
     onToggleFavorite: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -1026,7 +1139,7 @@ private fun AnyDeskPeerTile(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = peer.tailscaleIp,
+                        text = "${peer.tailscaleIp}:${peer.port}",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.secondary,
                         maxLines = 1,
@@ -1065,12 +1178,44 @@ private fun AnyDeskPeerTile(
                             },
                         )
                         DropdownMenuItem(
+                            text = { Text("Diagnose Reachability") },
+                            leadingIcon = {
+                                Icon(Icons.Rounded.NetworkCheck, contentDescription = null)
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                onDiagnose()
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Rename") },
+                            leadingIcon = {
+                                Icon(Icons.Rounded.Edit, contentDescription = null)
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                onRename()
+                            },
+                        )
+                        DropdownMenuItem(
                             text = { Text(if (peer.isFavorite) "Unpin Favorite" else "Pin Favorite") },
                             onClick = {
                                 menuExpanded = false
                                 onToggleFavorite()
                             },
                         )
+                        if (peer.hostIdentityFingerprint.isNotBlank()) {
+                            DropdownMenuItem(
+                                text = { Text("Forget Trusted Key") },
+                                leadingIcon = {
+                                    Icon(Icons.Rounded.KeyOff, contentDescription = null)
+                                },
+                                onClick = {
+                                    menuExpanded = false
+                                    onResetTrustedKey()
+                                },
+                            )
+                        }
                         DropdownMenuItem(
                             text = { Text("Remove", color = MaterialTheme.colorScheme.error) },
                             leadingIcon = {
@@ -1090,6 +1235,76 @@ private fun AnyDeskPeerTile(
             }
         }
     }
+}
+
+@Composable
+private fun DiagnosticReportDialog(
+    state: DiagnosticUiState,
+    onDismiss: () -> Unit,
+) {
+    val ext = MeshDeskThemeTokens.extended
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = {
+            Icon(
+                imageVector = Icons.Rounded.NetworkCheck,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.secondary,
+            )
+        },
+        title = { Text("Tailscale Reachability Check") },
+        text = {
+            when (state) {
+                is DiagnosticUiState.Running -> {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.5.dp)
+                        Text("Probing ${state.target} over Tailscale…")
+                    }
+                }
+                is DiagnosticUiState.Ready -> {
+                    val report = state.report
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            text = report.summary,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = if (report.reachable) ext.emerald else MaterialTheme.colorScheme.error,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        report.steps.forEach { step ->
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.Top,
+                            ) {
+                                Icon(
+                                    imageVector = if (step.passed) Icons.Rounded.CheckCircle else Icons.Rounded.ErrorOutline,
+                                    contentDescription = null,
+                                    tint = if (step.passed) ext.emerald else MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Column {
+                                    Text(step.title, style = MaterialTheme.typography.labelLarge)
+                                    Text(
+                                        text = step.detail,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                DiagnosticUiState.Idle -> Unit
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Close")
+            }
+        },
+    )
 }
 
 @Composable
